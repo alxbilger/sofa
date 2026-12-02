@@ -22,6 +22,8 @@
 #pragma once
 #include <sofa/component/animationloop/config.h>
 
+#include <sofa/core/objectmodel/DataCallback.h>
+
 #if !defined(SOFA_COMPONENT_ANIMATIONLOOP_CONSTRAINTANIMATIONLOOP_CPP)
 SOFA_HEADER_DEPRECATED_NOT_REPLACED("v26.06", "v26.12")
 #endif
@@ -118,6 +120,8 @@ public:
     Data<std::map < std::string, sofa::type::vector<SReal> > > d_graphForces; ///< Graph of each constraint's force at each step of the resolution
 
     ConstraintProblem *getConstraintProblem() {return bufCP1 ? &CP1 : &CP2;}
+
+    core::objectmodel::DataCallback c_constraintOrderCallBack;
 
 protected:
     void launchCollisionDetection(const core::ExecParams* params);

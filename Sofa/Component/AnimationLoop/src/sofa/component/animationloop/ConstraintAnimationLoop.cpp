@@ -241,6 +241,16 @@ ConstraintAnimationLoop::ConstraintAnimationLoop() :
 
     timer = nullptr;
 
+    c_constraintOrderCallBack.addInput(&d_constraintsStateVariables);
+    c_constraintOrderCallBack.addCallback([this]()
+    {
+       if (d_constraintsStateVariables.getValue().key() != "posVel")
+       {
+           msg_error() << "No other constraint order than 'posVel' is supported by this animation loop. ";
+           this->d_componentState.setValue(core::objectmodel::ComponentState::Invalid);
+       }
+    });
+
     msg_deprecated("ConstraintAnimationLoop") << "WARNING : ConstraintAnimationLoop is deprecated. Please use the combination of FreeMotionAnimationLoop and GenericConstraintSolver." ;
 }
 
@@ -302,6 +312,7 @@ void ConstraintAnimationLoop::freeMotion(const core::ExecParams* params, simulat
         if(d_schemeCorrection.getValue())
         {
             sofa::core::ConstraintParams cparams(*params);
+            setupConstraintOrder(cparams);
             sofa::core::MultiVecDerivId f =  core::vec_id::write_access::externalForce;
 
             for (auto cc : constraintCorrections)
@@ -388,6 +399,7 @@ void ConstraintAnimationLoop::setConstraintEquations(const core::ExecParams* par
 void ConstraintAnimationLoop::writeAndAccumulateAndCountConstraintDirections(const core::ExecParams* params, simulation::Node *context, unsigned int &numConstraints)
 {
     core::ConstraintParams cparams = core::ConstraintParams(*params);
+    setupConstraintOrder(cparams);
     cparams.setX(core::vec_id::read_access::freePosition);
     cparams.setV(core::vec_id::read_access::freeVelocity);
 
@@ -408,6 +420,7 @@ void ConstraintAnimationLoop::writeAndAccumulateAndCountConstraintDirections(con
 void ConstraintAnimationLoop::getIndividualConstraintViolations(const core::ExecParams* params, simulation::Node *context)
 {
     core::ConstraintParams cparams = core::ConstraintParams(*params);
+    setupConstraintOrder(cparams);
     cparams.setX(core::vec_id::read_access::freePosition);
     cparams.setV(core::vec_id::read_access::freeVelocity);
 
@@ -418,6 +431,7 @@ void ConstraintAnimationLoop::getIndividualConstraintSolvingProcess(const core::
 {
     /// calling getConstraintResolution: each constraint provides a method that is used to solve it during GS iterations
     core::ConstraintParams cparams = core::ConstraintParams(*params);
+    setupConstraintOrder(cparams);
     cparams.setX(core::vec_id::read_access::freePosition);
     cparams.setV(core::vec_id::read_access::freeVelocity);
 
@@ -428,6 +442,9 @@ void ConstraintAnimationLoop::computeComplianceInConstraintSpace()
 {
     /// calling getCompliance => getDelassusOperator(_W) = H*C*Ht
     dmsg_info_when(EMIT_EXTRA_DEBUG_MESSAGE) << "   4. get Compliance " ;
+
+    auto cparams = *core::constraintparams::defaultInstance();
+    setupConstraintOrder(cparams);
 
     SCOPED_TIMER_VARNAME(getComplianceTimer, "Get Compliance");
     for (const auto cc : constraintCorrections)
