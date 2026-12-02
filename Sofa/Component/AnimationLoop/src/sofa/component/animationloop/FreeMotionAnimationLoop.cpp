@@ -70,7 +70,6 @@ using DefaultConstraintSolver = sofa::component::constraint::lagrangian::solver:
 
 FreeMotionAnimationLoop::FreeMotionAnimationLoop()
     : d_solveConstraints(initData(&d_solveConstraints, true, "solveConstraints", "If true, constraints are solved. Otherwise, they are ignored."))
-    , d_constraintsStateVariables(initData(&d_constraintsStateVariables , ConstraintsStateVariables("posVel"), "constraintsStateVariables", "State variables on which the constraints are expressed and corrected: position only (statics), position and velocity, or velocity only"))
     , d_threadSafeVisitor(initData(&d_threadSafeVisitor, false, "threadSafeVisitor", "If true, do not use realloc and free visitors in fwdInteractionForceField."))
     , d_parallelCollisionDetectionAndFreeMotion(initData(&d_parallelCollisionDetectionAndFreeMotion, false, "parallelCollisionDetectionAndFreeMotion", "If true, executes free motion step and collision detection step in parallel."))
     , d_parallelODESolving(initData(&d_parallelODESolving, false, "parallelODESolving", "If true, solves all the ODEs in parallel during the free motion step."))
@@ -171,18 +170,7 @@ void FreeMotionAnimationLoop::step(const sofa::core::ExecParams* params, SReal d
         cparams.setDx(l_constraintSolver->getDx());
         cparams.setLambda(l_constraintSolver->getLambda());
     }
-    switch (d_constraintsStateVariables.getValue())
-    {
-        case ConstraintsStateVariables("pos"):
-            cparams.setOrder(core::ConstraintOrder::POS);
-            break;
-        case ConstraintsStateVariables("posVel"):
-            cparams.setOrder(core::ConstraintOrder::POS_AND_VEL);
-            break;
-        case ConstraintsStateVariables("vel"):
-            cparams.setOrder(core::ConstraintOrder::VEL);
-            break;
-    }
+    setupConstraintOrder(cparams);
 
     MultiVecDeriv dx(&vop, core::vec_id::write_access::dx);
     dx.realloc(&vop, !d_threadSafeVisitor.getValue(), true);

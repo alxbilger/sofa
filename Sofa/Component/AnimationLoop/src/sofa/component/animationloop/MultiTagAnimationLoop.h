@@ -25,6 +25,7 @@
 
 #include <sofa/core/behavior/BaseAnimationLoop.h>
 #include <sofa/simulation/CollisionAnimationLoop.h>
+#include <sofa/core/objectmodel/DataCallback.h>
 
 namespace sofa::component::animationloop
 {
@@ -49,6 +50,8 @@ public:
 
 private:
     sofa::core::objectmodel::TagSet tagList;
+
+    core::objectmodel::DataCallback c_constraintOrderCallBack;
 };
 
 } // namespace sofa::component::animationloop

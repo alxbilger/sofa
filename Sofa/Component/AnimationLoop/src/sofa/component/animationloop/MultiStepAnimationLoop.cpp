@@ -53,6 +53,16 @@ MultiStepAnimationLoop::MultiStepAnimationLoop() :
       d_collisionSteps( initData(&d_collisionSteps,1,"collisionSteps", "number of collision steps between each frame rendering") )
     , d_integrationSteps( initData(&d_integrationSteps,1,"integrationSteps", "number of integration steps between each collision detection") )
 {
+
+    c_constraintOrderCallBack.addInput(&d_constraintsStateVariables);
+    c_constraintOrderCallBack.addCallback([this]()
+    {
+       if (d_constraintsStateVariables.getValue().key() != "posVel")
+       {
+           msg_error() << "No other constraint order than 'posVel' is supported by this animation loop. ";
+           this->d_componentState.setValue(core::objectmodel::ComponentState::Invalid);
+       }
+    });
 }
 
 MultiStepAnimationLoop::~MultiStepAnimationLoop()
@@ -94,6 +104,7 @@ void MultiStepAnimationLoop::step(const sofa::core::ExecParams* params, SReal dt
     // initialize a constraint params object with default MultiVecId for 
     // constraint jacobian, free positions, free velocity vectors
     sofa::core::ConstraintParams cparams(*params); 
+    setupConstraintOrder(cparams);
 
     std::stringstream tmpStr;
     for (int c = 0; c < ncollis; ++c)

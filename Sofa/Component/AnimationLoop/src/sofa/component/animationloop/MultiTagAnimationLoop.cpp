@@ -51,6 +51,15 @@ void registerMultiTagAnimationLoop(sofa::core::ObjectFactory* factory)
 
 MultiTagAnimationLoop::MultiTagAnimationLoop()
 {
+    c_constraintOrderCallBack.addInput(&d_constraintsStateVariables);
+    c_constraintOrderCallBack.addCallback([this]()
+    {
+       if (d_constraintsStateVariables.getValue().key() != "posVel")
+       {
+           msg_error() << "No other constraint order than 'posVel' is supported by this animation loop. ";
+           this->d_componentState.setValue(core::objectmodel::ComponentState::Invalid);
+       }
+    });
 }
 
 MultiTagAnimationLoop::~MultiTagAnimationLoop()
@@ -95,6 +104,7 @@ void MultiTagAnimationLoop::step(const sofa::core::ExecParams* params, SReal dt)
     sofa::core::objectmodel::TagSet::iterator it;
 
     sofa::core::ConstraintParams cparams(*params);
+    setupConstraintOrder(cparams);
 
     for (it = tagList.begin(); it != tagList.end(); ++it)
     {

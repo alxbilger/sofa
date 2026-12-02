@@ -54,11 +54,17 @@ public:
     typedef sofa::core::objectmodel::BaseContext BaseContext;
     typedef sofa::core::objectmodel::BaseObjectDescription BaseObjectDescription;
 
+    MAKE_SELECTABLE_ITEMS(ConstraintsStateVariables,
+    sofa::helper::Item{.key = "pos", .description = "Position"},
+    sofa::helper::Item{.key = "posVel", .description = "Position and velocity"},
+    sofa::helper::Item{.key = "vel", .description = "Velocity"},
+    );
+
+    Data<ConstraintsStateVariables> d_constraintsStateVariables;
+
 protected:
     CollisionAnimationLoop();
     ~CollisionAnimationLoop() override;
-
-protected:
 
     /// @name Visitors
     /// These methods provides an abstract view of the mechanical system to animate.
@@ -77,6 +83,9 @@ protected:
 
     /// Activate IntegrationScheme
     virtual void integrate(const core::ExecParams* params, SReal dt);
+
+    /// Fill the constraint params with the right constraint order regarding the parameters
+    void setupConstraintOrder(core::ConstraintParams & cparams) const;
 
 
     typedef simulation::Node::Sequence<core::behavior::BaseIntegrationScheme> Solvers;

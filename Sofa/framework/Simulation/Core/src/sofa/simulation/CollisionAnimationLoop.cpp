@@ -31,6 +31,8 @@
 #include <sofa/simulation/events/IntegrateBeginEvent.h>
 #include <sofa/simulation/events/IntegrateEndEvent.h>
 #include <sofa/helper/ScopedAdvancedTimer.h>
+#include <sofa/core/ConstraintOrder.h>
+#include <sofa/core/ConstraintParams.h>
 
 #include <sofa/simulation/mechanicalvisitor/MechanicalIntegrationVisitor.h>
 using sofa::simulation::mechanicalvisitor::MechanicalIntegrationVisitor;
@@ -47,10 +49,13 @@ namespace simulation
 
 
 CollisionAnimationLoop::CollisionAnimationLoop()
+: d_constraintsStateVariables(initData(&d_constraintsStateVariables , ConstraintsStateVariables("posVel"), "constraintsStateVariables", "State variables on which the constraints are expressed and corrected: position only (statics), position and velocity, or velocity only"))
 {}
 
 CollisionAnimationLoop::~CollisionAnimationLoop()
 {}
+
+
 
 void CollisionAnimationLoop::preCollisionComputation(const core::ExecParams *params)
 {
@@ -104,6 +109,23 @@ void CollisionAnimationLoop::integrate(const core::ExecParams* params, SReal dt)
         eventPropagation.execute(getContext());
     }
 }
+
+void CollisionAnimationLoop::setupConstraintOrder(core::ConstraintParams & cparams) const
+{
+    switch (d_constraintsStateVariables.getValue())
+    {
+        case ConstraintsStateVariables("pos"):
+            cparams.setOrder(core::ConstraintOrder::POS);
+            break;
+        case ConstraintsStateVariables("posVel"):
+            cparams.setOrder(core::ConstraintOrder::POS_AND_VEL);
+            break;
+        case ConstraintsStateVariables("vel"):
+            cparams.setOrder(core::ConstraintOrder::VEL);
+            break;
+    }
+}
+
 
 const CollisionAnimationLoop::Solvers& CollisionAnimationLoop::getSolverSequence()
 {
