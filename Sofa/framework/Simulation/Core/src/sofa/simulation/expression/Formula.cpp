@@ -242,6 +242,8 @@ std::pair<std::string, FormulaWriter::Precedence> FormulaWriter::expression(cons
             return { "P " + ref(n.inputs[0], Application), Application };
         case Op::SquaredNorm:
             return { "|" + ref(n.inputs[0], Sum) + "|^2", Atom };
+        case Op::Dot:
+            return { "<" + ref(n.inputs[0], Sum) + ", " + ref(n.inputs[1], Sum) + ">", Atom };
 
         case Op::Map:
             return { mapping() + "(" + ref(n.inputs[0], Sum) + ")", Atom };

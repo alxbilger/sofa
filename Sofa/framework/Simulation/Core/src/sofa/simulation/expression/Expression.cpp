@@ -48,6 +48,7 @@ const char* toString(Op op)
         case Op::Retract: return "Retract";
         case Op::Project: return "Project";
         case Op::SquaredNorm: return "SquaredNorm";
+        case Op::Dot: return "Dot";
         case Op::Map: return "Map";
         case Op::Pushforward: return "Pushforward";
         case Op::Pullback: return "Pullback";
@@ -399,6 +400,23 @@ NodePtr Graph::squaredNorm(const NodePtr& u)
     return make(std::move(n));
 }
 
+NodePtr Graph::dot(const NodePtr& c, const NodePtr& t)
+{
+    if (c->space == Space::Tangent && t->space == Space::Cotangent) return dot(t, c);
+    if (c->space != Space::Cotangent || t->space != Space::Tangent)
+    {
+        throw std::invalid_argument("expression: a dot product pairs a cotangent and a tangent");
+    }
+    if (c->isZero() || t->isZero()) return constant(0);
+    const auto [a, cu] = splitScale(c);
+    const auto [b, tu] = splitScale(t);
+
+    Node n;
+    n.op = Op::Dot;
+    n.inputs.assign({ cu, tu });
+    return scale(a * b, make(std::move(n)));
+}
+
 NodePtr Graph::map(core::BaseMapping* phi, const NodePtr& x)
 {
     Node n;
@@ -531,6 +549,7 @@ NodePtr Graph::substitute(const NodePtr& root, const std::map<const Node*, NodeP
                 case Op::Retract: result = retract(in[0], in[1]); break;
                 case Op::Project: result = project(in[0]); break;
                 case Op::SquaredNorm: result = squaredNorm(in[0]); break;
+                case Op::Dot: result = dot(in[0], in[1]); break;
                 case Op::Map: result = map(n->mapping, in[0]); break;
                 case Op::Pushforward: result = pushforward(n->mapping, in[0], in[1]); break;
                 case Op::Pullback: result = pullback(n->mapping, in[0], in[1]); break;
@@ -610,6 +629,12 @@ Field retract(const Field& x, const Field& t)
 Scalar squaredNorm(const Field& u)
 {
     return { u.graph(), u.graph()->squaredNorm(u.node()) };
+}
+
+Scalar dot(const Field& c, const Field& t)
+{
+    const auto& g = graphOf(c, t);
+    return { g, g->dot(c.node(), t.node()) };
 }
 
 Field substitute(const Field& e, const Field& what, const Field& by)

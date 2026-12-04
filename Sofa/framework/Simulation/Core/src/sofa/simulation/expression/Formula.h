@@ -60,6 +60,7 @@ namespace sofa::simulation::expression
  * | Retract(x, t)                | x (+) t                                     |
  * | Project(u)                   | P u                                         |
  * | SquaredNorm(u)               | |u|^2                                       |
+ * | Dot(c, t)                    | <c, t>                                      |
  * | Join(a, b)                   | join(a, b)           (fields on different states) |
  *
  * Sub-expressions are named in the "where" clause:

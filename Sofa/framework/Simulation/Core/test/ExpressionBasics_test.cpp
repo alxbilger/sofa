@@ -663,6 +663,82 @@ TEST_F(ExpressionBasics, LikeTermsAreCollected)
     EXPECT_EQ(program.nbComponentCalls() - calls, 3u); // addMDx, and addDForce of mass and psi
 }
 
+/*************************************************************************************
+ * Dot product: a cotangent applied to a tangent
+ *************************************************************************************/
+
+TEST_F(ExpressionBasics, DotPairsACotangentAndATangent)
+{
+    expr::Context ctx(mappingGraph);
+    const auto x = ctx.point();
+    const auto v = ctx.tangent("v");
+    const auto g = expr::grad(ctx.potential(x), x);
+
+    // the work of g along v: sum_i g_i v_i
+    expr::Program program(ctx);
+    const SReal expected = a * (x0[0] - p) * v0[0] + a * (x0[1] - p) * v0[1];
+    EXPECT_NEAR(program.evaluate(expr::dot(g, v)), expected, 1e-12);
+    EXPECT_NEAR(program.evaluate(expr::dot(v, g)), expected, 1e-12); // the order does not matter
+    EXPECT_EQ(expr::formula(expr::dot(g, 2 * v), "w"), "w = 2*<grad mass(x) + grad psi(x), v>\n");
+
+    // two tangents (or two cotangents) cannot be paired without a metric
+    EXPECT_THROW(expr::dot(v, v), std::invalid_argument);
+    EXPECT_THROW(expr::dot(g, g), std::invalid_argument);
+}
+
+TEST_F(ExpressionBasics, DerivativesOfADotProduct)
+{
+    expr::Context ctx(mappingGraph);
+    const auto x = ctx.point();
+    const auto v = ctx.tangent("v");
+    const auto f = ctx.cotangent("f");
+    const auto E = ctx.potential(x);
+    const auto g = expr::grad(E, x);
+
+    expr::Program program(ctx);
+
+    // reverse mode: grad <g(x), v> = H v, a Hessian-vector product (H = a I)
+    program.assign(f, expr::grad(expr::dot(g, v), x));
+    for (int i = 0; i < 2; ++i) EXPECT_NEAR(force(i), a * v0[i], 1e-12);
+
+    // a quadratic form: grad 1/2 <M v, v> = M v
+    program.assign(f, expr::grad(0.5 * expr::dot(ctx.metric(x)(v), v), v));
+    for (int i = 0; i < 2; ++i) EXPECT_NEAR(force(i), m * v0[i], 1e-12);
+}
+
+TEST_F(ExpressionBasics, GradientOfAnIncrementalPotential)
+{
+    // Backward Euler as a minimization: Phi(v) = 1/2 <M (v - v0), v - v0> + E(x0 (+) h v).
+    // Its gradient is h R(v), with R the residual of backward Euler, and its Hessian M + h^2 H.
+    constexpr SReal h = 0.1;
+    expr::Context ctx(mappingGraph);
+    const auto x = ctx.point();
+    const auto v = ctx.tangent("v");
+    const auto x0v = ctx.newPoint("x0");
+    const auto v0v = ctx.newTangent("v0");
+    const auto f = ctx.cotangent("f");
+    const auto M = ctx.metric(x);
+    const auto Phi = expr::substitute(0.5 * expr::dot(M(v - v0v), v - v0v) + ctx.potential(x), x,
+                                      expr::retract(x0v, h * v));
+    const expr::DiffOptions neglect { expr::MissingRulePolicy::Neglect, nullptr }; // dM/dx
+    const auto G = expr::grad(Phi, v, neglect);
+    const auto A = expr::grad(G, v, neglect);
+
+    EXPECT_EQ(expr::formula(G, "G"),
+        "G = M_mass(p1) (v - v0) + 0.1*(grad mass(p1) + grad psi(p1))\n"
+        "  where\n"
+        "    p1 = x0 (+) 0.1*v\n");
+    EXPECT_EQ(expr::formula(A, "A"),            // symmetric by construction
+        "A(dv) = M_mass(p1) dv + 0.01*(hess mass(p1) dv + hess psi(p1) dv)\n"
+        "  where\n"
+        "    p1 = x0 (+) 0.1*v\n");
+
+    // with x0 = 0 and v0 = 0 (owned variables, not assigned): G = M v + h g(h v)
+    expr::Program program(ctx);
+    program.run({ expr::assign(f, G) });
+    for (int i = 0; i < 2; ++i) EXPECT_NEAR(force(i), m * v0[i] + h * a * (h * v0[i] - p), 1e-12);
+}
+
 }  // namespace
 
 }  // namespace sofa

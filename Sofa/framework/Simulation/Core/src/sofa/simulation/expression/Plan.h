@@ -93,6 +93,7 @@ struct SOFA_SIMULATION_CORE_API Instruction
         AddMDx,      ///< out += factor M b                             BaseMass::addMDx
         Energy,      ///< scalar out = psi(a)                           BaseForceField::getPotentialEnergy
         SquaredNorm, ///< scalar out = |a|^2
+        Dot,         ///< scalar out = <a, b>
         SetScalar,   ///< scalar out = factor
         AddScalar    ///< scalar out += factor * scalar a
     };

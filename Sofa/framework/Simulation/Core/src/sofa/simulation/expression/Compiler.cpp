@@ -347,6 +347,14 @@ private:
                 push({ Kind::SquaredNorm, n.get(), out, u });
                 break;
             }
+            case Op::Dot:
+            {
+                const int c = in(0);
+                const int t = in(1);
+                out = newScalar(*n);
+                push({ Kind::Dot, n.get(), out, c, t });
+                break;
+            }
             case Op::Map:
             {
                 const int x = in(0);

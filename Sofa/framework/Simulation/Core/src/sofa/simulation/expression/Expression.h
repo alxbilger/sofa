@@ -63,6 +63,7 @@ enum class Op
     Retract,            ///< (x, t) the point x moved along the tangent t: x (+) t
     Project,            ///< (u) projection on the admissible directions (projective constraints)
     SquaredNorm,        ///< (u) |u|^2
+    Dot,                ///< (c, t) <c, t>: a cotangent applied to a tangent (e.g. a work)
 
     Map,                ///< (x) phi(x)                       BaseMapping::apply
     Pushforward,        ///< (x, t) J(x) t                    BaseMapping::applyJ
@@ -134,6 +135,7 @@ public:
     NodePtr retract(const NodePtr& x, const NodePtr& t);
     NodePtr project(const NodePtr& u);
     NodePtr squaredNorm(const NodePtr& u);
+    NodePtr dot(const NodePtr& c, const NodePtr& t);
 
     NodePtr map(core::BaseMapping* phi, const NodePtr& x);
     NodePtr pushforward(core::BaseMapping* phi, const NodePtr& x, const NodePtr& t);
@@ -252,6 +254,10 @@ SOFA_SIMULATION_CORE_API Field retract(const Field& x, const Field& t);
 
 /// |u|^2, for a tangent or a cotangent field.
 SOFA_SIMULATION_CORE_API Scalar squaredNorm(const Field& u);
+
+/// <c, t>: a cotangent applied to a tangent, e.g. a force and a displacement give a work. The
+/// order of the arguments does not matter.
+SOFA_SIMULATION_CORE_API Scalar dot(const Field& c, const Field& t);
 
 /**
  * @brief @p e in which the sub-expression @p what is replaced by @p by.

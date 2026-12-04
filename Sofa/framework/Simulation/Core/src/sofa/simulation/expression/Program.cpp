@@ -433,6 +433,18 @@ void Program::execute(const Instruction& i, Compiled& c)
             c.scalars[i.out] = 0;
             for (auto* s : vectors[i.a].states) c.scalars[i.out] += s->vDot(&mp, id(i.a, s), id(i.a, s));
             break;
+        case Kind::Dot:
+            // on the states of both fields (zero elsewhere)
+            c.scalars[i.out] = 0;
+            for (auto* s : vectors[i.a].states)
+            {
+                const auto& other = vectors[i.b].states;
+                if (std::find(other.begin(), other.end(), s) != other.end())
+                {
+                    c.scalars[i.out] += s->vDot(&mp, id(i.a, s), id(i.b, s));
+                }
+            }
+            break;
         case Kind::SetScalar:
             c.scalars[i.out] = i.factor;
             break;

@@ -95,8 +95,14 @@ NodePtr jvpRule(Graph& g, const Node& n, const type::vector<NodePtr>& d, const D
             return d[0] ? g.project(d[0]) : nullptr;
 
         case Op::SquaredNorm:
-            missing(0, "derivative of a squared norm (no dot product op yet)");
+            // 2 u.du is a Euclidean product of two (co)tangents, not a dot product of a cotangent
+            // and a tangent: use dot(c, t) for a scalar to differentiate
+            missing(0, "derivative of a squared norm (Euclidean, not a dot product)");
             return nullptr;
+
+        case Op::Dot:
+            // d<c, t> = <dc, t> + <c, dt>
+            return sumOf(g, { d[0] ? g.dot(d[0], in[1]) : nullptr, d[1] ? g.dot(in[0], d[1]) : nullptr });
 
         case Op::Map:
             // d phi(x) = J dx
@@ -121,9 +127,8 @@ NodePtr jvpRule(Graph& g, const Node& n, const type::vector<NodePtr>& d, const D
                 d[1] ? g.pullbackDerivative(n.mapping, in[0], d[1], in[2]) : nullptr });
 
         case Op::Value:
-            // would be <g(y, r), dy>: requires a dot product op between a cotangent and a tangent
-            missing(0, "directional derivative of a scalar value (no dot product op yet): use the reverse mode");
-            return nullptr;
+            // d psi(y) = <grad psi(y), dy>; the value does not depend on the rate
+            return d[0] ? g.dot(g.gradient(n.scalarFunction, in[0], in[1]), d[0]) : nullptr;
 
         case Op::Gradient:
             // dg = dg/dy dy + dg/dr dr
@@ -177,7 +182,20 @@ type::vector<VjpContribution> vjpRule(Graph& g, const Node& n, const NodePtr& ct
             break;
 
         case Op::SquaredNorm:
-            result[0].missing = "derivative of a squared norm (no dot product op yet)";
+            result[0].missing = "derivative of a squared norm (Euclidean, not a dot product)";
+            break;
+
+        case Op::Dot:
+            // s <c, t>: c <- s t, t <- s c
+            if (ct->op == Op::Constant)
+            {
+                result[0].value = g.scale(ct->factor, in[1]);
+                result[1].value = g.scale(ct->factor, in[0]);
+            }
+            else
+            {
+                result[0].missing = result[1].missing = "non-constant cotangent of a scalar";
+            }
             break;
 
         case Op::Map:

@@ -66,7 +66,7 @@ bool Instruction::isComponentCall() const
     switch (kind)
     {
         case Kind::Clear: case Kind::VOp: case Kind::Written:
-        case Kind::SquaredNorm: case Kind::SetScalar: case Kind::AddScalar:
+        case Kind::SquaredNorm: case Kind::Dot: case Kind::SetScalar: case Kind::AddScalar:
             return false;
         default:
             return true;
@@ -81,6 +81,8 @@ sofa::type::vector<int> Instruction::vectors() const
             return {};
         case Kind::Energy: case Kind::SquaredNorm:
             return { a };
+        case Kind::Dot:
+            return { a, b };
         default:
         {
             sofa::type::vector<int> result;
@@ -148,6 +150,8 @@ std::string textOf(const Plan& plan, const Instruction& i)
             return s(i.out) + " = " + component + ".getPotentialEnergy(x: " + v(i.a) + ")";
         case Instruction::Kind::SquaredNorm:
             return s(i.out) + " = vDot(" + v(i.a) + ", " + v(i.a) + ")";
+        case Instruction::Kind::Dot:
+            return s(i.out) + " = vDot(" + v(i.a) + ", " + v(i.b) + ")";
         case Instruction::Kind::SetScalar:
             return s(i.out) + " = " + num(i.factor);
         case Instruction::Kind::AddScalar:
