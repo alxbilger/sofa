@@ -89,7 +89,20 @@ public:
     /// Squared norm of a tangent or cotangent field, in the coordinates of the states.
     SReal squaredNorm(const Field& f);
 
-    /// Task list of the evaluation of @p roots, with the component method each task calls.
+    /**
+     * @brief Human-readable execution plan: the steps of a first evaluation, in order.
+     *
+     * Each step computes one vector (named as in formula()) and lists its atomic operations:
+     * calls of component methods (addForce, applyJT, ...) with their factors, and vector
+     * operations (resetVec, vOp). For an operator, the steps marked with '*' depend on the seed:
+     * they are the only ones executed again when the operator is applied again.
+     */
+    static std::string executionPlan(const Scalar& s, const std::string& name = "E");
+    static std::string executionPlan(const Field& f, const std::string& name = "f");
+    static std::string executionPlan(const LinOp& op, const std::string& name = "A");
+
+    /// Task list of the evaluation of @p roots, with the component method each task calls
+    /// (compact, for debugging the library: see executionPlan for a readable version).
     static std::string describe(const sofa::type::vector<NodePtr>& roots);
     static std::string describe(const LinOp& op);
 

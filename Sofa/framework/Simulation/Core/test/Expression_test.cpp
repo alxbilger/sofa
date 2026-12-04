@@ -269,6 +269,56 @@ TEST_F(ExpressionTest, ThirdOrderHasNoRule)
     EXPECT_THROW(expr::grad(H(t), x), expr::MissingRuleError);
 }
 
+TEST_F(ExpressionTest, ExecutionPlanThroughAMapping)
+{
+    expr::Context ctx(mappingGraph);
+    const auto x = ctx.point();
+    const auto H = expr::grad(expr::grad(ctx.potential(x), x), x);
+    const auto plan = expr::Program::executionPlan(H, "H");
+
+    const auto contains = [&](const std::string& line) { return plan.find(line) != std::string::npos; };
+    EXPECT_TRUE(contains("  inputs: x (point), dx (tangent, operator input)\n"));
+    EXPECT_TRUE(contains("    1. y = phi(x)\n         phi.apply(out: y, in: x)\n"));
+    EXPECT_TRUE(contains(" *  3. dx_y = J_phi(x) dx   (uses the linearization of step 1)\n"
+                         "         phi.applyJ(out: dx_y, in: dx)\n"));
+    EXPECT_TRUE(contains("psi2.addDForce(df: c1, dx: dx_y, x: y, v: zero_y)   with kFactor = -1, bFactor = 0\n"));
+    EXPECT_TRUE(contains("    7. prepare dJ_phi(x)^T[g_psi2]   (uses the linearization of step 1)\n"
+                         "         phi.updateK(childForce: g_psi2)\n"));
+    EXPECT_TRUE(contains("12 steps, 9 component calls"));
+    std::cout << plan;
+}
+
+TEST_F(ExpressionTest, FormulasThroughAMapping)
+{
+    expr::Context ctx(mappingGraph);
+    const auto x = ctx.point();
+    const auto v = ctx.tangent("v");
+    const auto E = ctx.potential(x);
+    const auto g = expr::grad(E, x);
+    const auto H = expr::grad(g, x);
+    const auto B = expr::grad(expr::grad(ctx.potential(x, v), x), v);
+
+    EXPECT_EQ(expr::formula(E),
+        "E = psi1(x) + psi2(y)\n"
+        "  where\n"
+        "    y = phi(x)\n");
+    EXPECT_EQ(expr::formula(g, "g"),
+        "g = J_phi(x)^T grad psi2(y) + grad psi1(x)\n"
+        "  where\n"
+        "    y = phi(x)\n");
+    EXPECT_EQ(expr::formula(H, "H"),
+        "H(dx) = J_phi(x)^T hess psi2(y) dx_y + dJ_phi(x)^T[grad psi2(y)] dx + hess psi1(x) dx\n"
+        "  where\n"
+        "    y    = phi(x)\n"
+        "    dx_y = J_phi(x) dx\n");
+    EXPECT_EQ(expr::formula(B, "B"),
+        "B(dv) = J_phi(x)^T d_r grad psi2(y; v_y) dv_y + d_r grad psi1(x; v) dv\n"
+        "  where\n"
+        "    y    = phi(x)\n"
+        "    v_y  = J_phi(x) v\n"
+        "    dv_y = J_phi(x) dv\n");
+}
+
 }  // namespace
 
 }  // namespace sofa

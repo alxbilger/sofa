@@ -143,9 +143,11 @@ protected:
         root->addObject(mo);
 
         auto psi = core::objectmodel::New<Quadratic>();
+        psi->setName("psi");
         psi->a = a; psi->p = p; psi->d = d;
         root->addObject(psi);
         auto mass = core::objectmodel::New<ConstantMetric>();
+        mass->setName("mass");
         mass->m = m;
         root->addObject(mass);
 
@@ -518,16 +520,65 @@ TEST_F(ExpressionBasics, ProjectionRemovesTheFixedDirections)
  * Inspection
  *************************************************************************************/
 
-TEST_F(ExpressionBasics, ExpressionsCanBePrinted)
+TEST_F(ExpressionBasics, FourWaysToPrintAnExpression)
 {
     expr::Context ctx(mappingGraph);
     const auto x = ctx.point();
     const auto g = expr::grad(ctx.potential(x), x);
-    const auto H = expr::grad(g, x);
 
-    EXPECT_NE(g.toString().find("Gradient"), std::string::npos);                     // the DAG
-    EXPECT_NE(expr::Program::describe(H).find("addDForce"), std::string::npos);       // the SOFA calls
-    std::cout << "g =\n" << g.toString() << "tasks of H:\n" << expr::Program::describe(H);
+    // 1. formula: what is computed, for humans
+    EXPECT_EQ(expr::formula(g, "g"), "g = grad mass(x) + grad psi(x)\n");
+
+    // 2. executionPlan: how it is computed, for humans (each step and its atomic operations)
+    EXPECT_EQ(expr::Program::executionPlan(g, "g"),
+        "Execution plan of g\n"
+        "  inputs: x (point)\n"
+        "    1. zero_x = 0\n"
+        "         resetVec(zero_x)\n"
+        "    2. g_mass = grad mass(x)\n"
+        "         resetVec(g_mass)\n"
+        "         mass.addForce(f: g_mass, x: x, v: zero_x)   adds the force, i.e. -gradient\n"
+        "         vOp(g_mass = -g_mass)\n"
+        "    3. g_psi = grad psi(x)\n"
+        "         resetVec(g_psi)\n"
+        "         psi.addForce(f: g_psi, x: x, v: zero_x)   adds the force, i.e. -gradient\n"
+        "         vOp(g_psi = -g_psi)\n"
+        "    4. g = g_mass + g_psi\n"
+        "         resetVec(g)\n"
+        "         vOp(g += g_mass)\n"
+        "         vOp(g += g_psi)\n"
+        "  4 steps, 2 component calls\n");
+
+    // 3. toString: what is computed, node by node (the IR, for debugging the library)
+    EXPECT_NE(g.toString().find("Gradient[psi]"), std::string::npos);
+
+    // 4. describe: how it is computed, task by task (for debugging the library)
+    EXPECT_NE(expr::Program::describe({g.node()}).find("BaseForceField::addForce"), std::string::npos);
+}
+
+TEST_F(ExpressionBasics, FormulaOfABackwardEulerStep)
+{
+    // The residual of a backward Euler step and the Newton operator derived from it
+    constexpr SReal h = 0.01;
+    expr::Context ctx(mappingGraph);
+    const auto x = ctx.point();
+    const auto v = ctx.tangent("v");
+    const auto x0 = ctx.newPoint("x0");
+    const auto v0 = ctx.newTangent("v0");
+    const auto g = expr::grad(ctx.potential(x, v), x);
+    const auto M = ctx.metric(x);
+    const auto R = expr::substitute((1 / h) * M(v - v0) + g, x, expr::retract(x0, h * v));
+    const auto A = expr::grad(R, v, { expr::MissingRulePolicy::Neglect, nullptr });
+
+    EXPECT_EQ(expr::formula(R, "R"),
+        "R = grad mass(p1; v) + grad psi(p1; v) + 100*M_mass(p1) (v - v0)\n"
+        "  where\n"
+        "    p1 = x0 (+) 0.01*v\n");
+    EXPECT_EQ(expr::formula(A, "A"),
+        "A(dv) = 0.01*hess mass(p1; v) dv + d_r grad mass(p1; v) dv + 0.01*hess psi(p1; v) dv"
+        " + d_r grad psi(p1; v) dv + 100*M_mass(p1) dv\n"
+        "  where\n"
+        "    p1 = x0 (+) 0.01*v\n");
 }
 
 }  // namespace

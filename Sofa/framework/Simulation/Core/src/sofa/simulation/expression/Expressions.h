@@ -51,6 +51,7 @@
  * @endcode
  */
 #include <sofa/simulation/expression/Expression.h>
+#include <sofa/simulation/expression/Formula.h>
 #include <sofa/simulation/expression/Rules.h>
 #include <sofa/simulation/expression/Differentiation.h>
 #include <sofa/simulation/expression/Context.h>

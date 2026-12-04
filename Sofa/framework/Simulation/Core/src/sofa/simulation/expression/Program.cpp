@@ -20,6 +20,7 @@
 * Contact information: contact@sofa-framework.org                             *
 ******************************************************************************/
 #include <sofa/simulation/expression/Program.h>
+#include <sofa/simulation/expression/Formula.h>
 
 #include <sofa/core/BaseMapping.h>
 #include <sofa/core/behavior/BaseForceField.h>
@@ -34,6 +35,8 @@
 #include <algorithm>
 #include <functional>
 #include <unordered_set>
+#include <unordered_map>
+#include <iomanip>
 
 namespace sofa::simulation::expression
 {
@@ -605,6 +608,175 @@ std::string Program::describe(const LinOp& op)
 {
     if (op.isZero()) return "zero operator\n";
     return describe(type::vector<NodePtr>{ op.output() });
+}
+
+namespace
+{
+
+/// Atomic operations of the lowering of a node (must mirror Program::execute).
+type::vector<std::string> atomicOperations(const Node& n, const std::function<std::string(const NodePtr&)>& name,
+                                           const std::string& out)
+{
+    const auto in = [&](std::size_t i) { return name(n.inputs[i]); };
+    const auto component = [&](const core::objectmodel::Base* c) { return FormulaWriter::componentName(c); };
+    const auto num = FormulaWriter::number;
+
+    switch (n.op)
+    {
+        case Op::Variable:
+        case Op::Constant:
+            return {};
+        case Op::Zero:
+            return { "resetVec(" + out + ")" };
+        case Op::Join:
+        {
+            std::string pieces;
+            for (std::size_t i = 0; i < n.inputs.size(); ++i) pieces += (i ? ", " : "") + in(i);
+            return { "(no operation: " + out + " refers to the vectors of " + pieces + ")" };
+        }
+        case Op::Sum:
+        {
+            if (n.space == Space::Scalar)
+            {
+                std::string terms;
+                for (std::size_t i = 0; i < n.inputs.size(); ++i) terms += (i ? " + " : "") + in(i);
+                return { out + " = " + terms };
+            }
+            type::vector<std::string> ops { "resetVec(" + out + ")" };
+            for (std::size_t i = 0; i < n.inputs.size(); ++i) ops.push_back("vOp(" + out + " += " + in(i) + ")");
+            return ops;
+        }
+        case Op::Scale:
+            if (n.space == Space::Scalar) return { out + " = " + num(n.factor) + " * " + in(0) };
+            return { "vOp(" + out + " = " + num(n.factor) + " * " + in(0) + ")" };
+        case Op::Retract:
+            return { "vOp(" + out + " = " + in(0) + " + " + in(1) + ")" };
+        case Op::Project:
+            return { "vOp(" + out + " = " + in(0) + ")",
+                     "projectResponse(" + out + ")   [all the projective constraints of the mapping graph]" };
+
+        case Op::Map:
+            return { component(n.mapping) + ".apply(out: " + out + ", in: " + in(0) + ")" };
+        case Op::Pushforward:
+            return { component(n.mapping) + ".applyJ(out: " + out + ", in: " + in(1) + ")" };
+        case Op::Pullback:
+            return { "resetVec(" + out + ")",
+                     component(n.mapping) + ".applyJT(out: " + out + ", in: " + in(1) + ")" };
+        case Op::PreparePullbackDerivative:
+            return { component(n.mapping) + ".updateK(childForce: " + in(1) + ")" };
+        case Op::PullbackDerivative:
+            return { "resetVec(" + out + ")",
+                     component(n.mapping) + ".applyDJT(out: " + out + ", childForce: " + in(1) + ")   with dx = "
+                         + in(2) + ", f = " + in(1) + ", kFactor = 1" };
+
+        case Op::Value:
+            return { out + " = " + component(n.scalarFunction) + ".getPotentialEnergy(x: " + in(0) + ")" };
+        case Op::Gradient:
+            return { "resetVec(" + out + ")",
+                     component(n.scalarFunction) + ".addForce(f: " + out + ", x: " + in(0) + ", v: " + in(1)
+                         + ")   adds the force, i.e. -gradient",
+                     "vOp(" + out + " = -" + out + ")" };
+        case Op::GradientDerivative:
+            return { "resetVec(" + out + ")",
+                     component(n.scalarFunction) + ".addDForce(df: " + out + ", dx: " + in(2) + ", x: " + in(0)
+                         + ", v: " + in(1) + ")   with kFactor = " + num(-n.factor) + ", bFactor = " + num(-n.factor2) };
+        case Op::MetricProduct:
+            return { "resetVec(" + out + ")",
+                     component(n.metric) + ".addMDx(f: " + out + ", factor: 1)   with dx = " + in(1) };
+    }
+    return { "?" };
+}
+
+/// Calls of component methods, as opposed to vector operations and scalar arithmetic.
+bool isComponentCall(const std::string& op)
+{
+    for (const char* method : { ".apply(", ".applyJ(", ".applyJT(", ".updateK(", ".applyDJT(", ".getPotentialEnergy(",
+                                ".addForce(", ".addDForce(", ".addMDx(", "projectResponse(" })
+    {
+        if (op.find(method) != std::string::npos) return true;
+    }
+    return false;
+}
+
+std::string executionPlanOf(const NodePtr& root, const std::string& rootName, const NodePtr& seed)
+{
+    FormulaWriter writer(root, FormulaWriter::Naming::All, rootName);
+    const auto name = [&](const NodePtr& n) -> std::string
+    {
+        if (const auto* s = writer.nameOf(n.get())) return *s;
+        if (n->op == Op::Variable) return FormulaWriter::variableName(*n);
+        if (n->op == Op::Constant) return FormulaWriter::number(n->factor);
+        return "?";
+    };
+
+    const auto order = topologicalOrder({root}, true);
+
+    // inputs of the computation
+    std::string inputs;
+    for (const Node* n : order)
+    {
+        if (n->op != Op::Variable) continue;
+        inputs += (inputs.empty() ? "" : ", ") + FormulaWriter::variableName(*n) + " (" + toString(n->space)
+                  + (seed && n == seed.get() ? ", operator input" : "") + ")";
+    }
+
+    // steps depending on the seed (re-executed at each application of an operator)
+    std::unordered_set<const Node*> dependsOnSeed;
+    if (seed) dependsOnSeed.insert(seed.get());
+    for (const Node* n : order)
+    {
+        for (const auto& i : n->inputs)
+            if (dependsOnSeed.contains(i.get())) dependsOnSeed.insert(n);
+    }
+
+    std::ostringstream oss;
+    oss << "Execution plan of " << rootName << "\n";
+    oss << "  inputs: " << inputs << "\n";
+
+    std::unordered_map<const Node*, int> stepOf;
+    int step = 0, calls = 0;
+    for (const Node* n : order)
+    {
+        if (n->op == Op::Variable || n->op == Op::Constant) continue;
+        stepOf[n] = ++step;
+
+        const auto* named = writer.nameOf(n);
+        std::string header = named ? *named + " = " + writer.definition(*n) : writer.definition(*n);
+        if (n->linearization && stepOf.contains(n->linearization.get()))
+        {
+            header += "   (uses the linearization of step " + std::to_string(stepOf.at(n->linearization.get())) + ")";
+        }
+        oss << (dependsOnSeed.contains(n) ? " *" : "  ") << std::setw(3) << step << ". " << header << "\n";
+
+        for (const auto& op : atomicOperations(*n, name, named ? *named : std::string()))
+        {
+            oss << "         " << op << "\n";
+            if (isComponentCall(op)) ++calls;
+        }
+    }
+    oss << "  " << step << " steps, " << calls << " component calls";
+    if (seed) oss << " ; '*': re-executed at each application of the operator";
+    oss << "\n";
+    return oss.str();
+}
+
+}  // namespace
+
+std::string Program::executionPlan(const Scalar& s, const std::string& name)
+{
+    return executionPlanOf(s.node(), name, nullptr);
+}
+
+std::string Program::executionPlan(const Field& f, const std::string& name)
+{
+    return executionPlanOf(f.node(), name, nullptr);
+}
+
+std::string Program::executionPlan(const LinOp& op, const std::string& name)
+{
+    const std::string lhs = name + "(" + (op.seed() ? FormulaWriter::variableName(*op.seed()) : std::string("t")) + ")";
+    if (op.isZero()) return "Execution plan of " + lhs + ": nothing (zero operator)\n";
+    return executionPlanOf(op.output(), lhs, op.seed());
 }
 
 }  // namespace sofa::simulation::expression
