@@ -529,25 +529,19 @@ TEST_F(ExpressionBasics, FourWaysToPrintAnExpression)
     // 1. formula: what is computed, for humans
     EXPECT_EQ(expr::formula(g, "g"), "g = grad mass(x) + grad psi(x)\n");
 
-    // 2. executionPlan: how it is computed, for humans (each step and its atomic operations)
+    // 2. executionPlan: how it is computed, for humans (each step and its atomic operations).
+    //    Both forces are added directly into the vector of g (fusion), then negated once.
     EXPECT_EQ(expr::Program::executionPlan(g, "g"),
         "Execution plan of g\n"
         "  inputs: x (point)\n"
         "    1. zero_x = 0\n"
         "         resetVec(zero_x)\n"
-        "    2. g_mass = grad mass(x)\n"
-        "         resetVec(g_mass)\n"
-        "         mass.addForce(f: g_mass, x: x, v: zero_x)   adds the force, i.e. -gradient\n"
-        "         vOp(g_mass = -g_mass)\n"
-        "    3. g_psi = grad psi(x)\n"
-        "         resetVec(g_psi)\n"
-        "         psi.addForce(f: g_psi, x: x, v: zero_x)   adds the force, i.e. -gradient\n"
-        "         vOp(g_psi = -g_psi)\n"
-        "    4. g = g_mass + g_psi\n"
+        "    2. g = grad mass(x) + grad psi(x)\n"
         "         resetVec(g)\n"
-        "         vOp(g += g_mass)\n"
-        "         vOp(g += g_psi)\n"
-        "  4 steps, 2 component calls\n");
+        "         mass.addForce(f: g, x: x, v: zero_x)   adds the force, i.e. -gradient\n"
+        "         psi.addForce(f: g, x: x, v: zero_x)   adds the force, i.e. -gradient\n"
+        "         vOp(g = -g)\n"
+        "  2 steps, 2 component calls, 2 vectors\n");
 
     // 3. toString: what is computed, node by node (the IR, for debugging the library)
     EXPECT_NE(g.toString().find("Gradient[psi]"), std::string::npos);

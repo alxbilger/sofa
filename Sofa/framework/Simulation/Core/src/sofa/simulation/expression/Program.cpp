@@ -26,6 +26,7 @@
 #include <sofa/core/behavior/BaseForceField.h>
 #include <sofa/core/behavior/BaseMass.h>
 #include <sofa/core/behavior/BaseMechanicalState.h>
+#include <sofa/core/behavior/BaseProjectiveConstraintSet.h>
 #include <sofa/simulation/DifferentialOperations.h>
 #include <sofa/simulation/MappingGraph.h>
 #include <sofa/simulation/MappingGraphMechanicalOperations.h>
@@ -78,6 +79,23 @@ bool isLinearizationOp(Op op)
     return op == Op::Map || op == Op::Gradient || op == Op::PreparePullbackDerivative;
 }
 
+/// Ops whose component method adds to its output vector (instead of overwriting it).
+bool accumulates(Op op)
+{
+    return op == Op::Pullback || op == Op::PullbackDerivative || op == Op::Gradient
+        || op == Op::GradientDerivative || op == Op::MetricProduct;
+}
+
+/// Can @p n be computed directly in the vector of the Sum using it? It must accumulate, and this
+/// Sum must be its only consumer among the nodes in use.
+bool fusableIntoSum(const Node& n, const std::unordered_map<const Node*, Graph::Usage>& usage)
+{
+    if (!accumulates(n.op)) return false;
+    const auto it = usage.find(&n);
+    return it != usage.end() && it->second.nbConsumers == 1 && it->second.consumer->op == Op::Sum
+        && it->second.consumer->isField();
+}
+
 std::pair<const void*, Op> componentKey(const Node& n)
 {
     const void* component = n.mapping ? static_cast<const void*>(n.mapping)
@@ -100,10 +118,69 @@ Program::~Program()
     for (auto& [node, s] : m_slots)
     {
         if (!s.allocated) continue;
-        if (node->space == Space::Point)
-            m_vop.v_free(s.pointW, false, true);
-        else
-            m_vop.v_free(s.derivW, false, true);
+        for (auto* state : node->states)
+        {
+            if (node->space == Space::Point)
+                state->vFree(&m_mparams, s.pointW.getId(state));
+            else
+                state->vFree(&m_mparams, s.derivW.getId(state));
+        }
+    }
+}
+
+void Program::updateUsage()
+{
+    m_usage = m_context.graph()->usage();
+}
+
+bool Program::isFused(const Node& n)
+{
+    return fusableIntoSum(n, m_usage) && !slot(&n).evaluated && !m_storedIn.contains(&n);
+}
+
+void Program::executeFused(const Node& n, core::MultiVecDerivId out)
+{
+    if (n.linearization) ensureLinearized(n.linearization.get());
+    ++m_nbExecutedTasks;
+    accumulate(n, out);
+    if (isLinearizationOp(n.op))
+    {
+        slot(&n).linearized = true; // its value is not available, but the component is linearized
+        m_componentLinearization[componentKey(n)] = &n;
+    }
+}
+
+void Program::accumulate(const Node& n, core::MultiVecDerivId out)
+{
+    core::MechanicalParams mp(m_mparams);
+    const auto in = [&](std::size_t i) -> const Slot& { return slot(n.inputs[i].get()); };
+    switch (n.op)
+    {
+        case Op::Pullback:
+            n.mapping->applyJT(&mp, out, in(1).deriv);
+            break;
+        case Op::PullbackDerivative:
+            mp.setDx(in(2).deriv);
+            mp.setF(in(1).deriv); // some mappings read the cotangent from mparams instead of the argument
+            mp.setKFactor(1);
+            n.mapping->applyDJT(&mp, out, in(1).deriv);
+            break;
+        case Op::Gradient: // SOFA computes the force, -g
+            n.scalarFunction->addForce(&mp, out, in(0).point, in(1).deriv);
+            break;
+        case Op::GradientDerivative:
+            // a dg/dy t + b dg/dr t = -(a K t + b B t), with K = df/dy and B = df/dr
+            mp.setKFactor(-n.factor);
+            mp.setBFactor(-n.factor2);
+            n.scalarFunction->addDForce(&mp, out, in(2).deriv, in(0).point, in(1).deriv);
+            break;
+        case Op::MetricProduct:
+            // TODO: BaseMass has no point argument: the metric is evaluated at the current state
+            mp.setDx(in(1).deriv);
+            n.metric->addMDx(&mp, out, 1.0);
+            break;
+        default:
+            throw std::logic_error("expression: " + n.label() + " does not accumulate into its output");
     }
 }
 
@@ -209,11 +286,15 @@ void Program::written(const Node& var)
     memo.clear();
     for (auto& [node, s] : m_slots)
     {
-        if (dependsOnVar(node, true)) s.evaluated = false;
+        if (dependsOnVar(node, true))
+        {
+            s.evaluated = false;
+            s.linearized = false;
+        }
     }
     for (auto it = m_componentLinearization.begin(); it != m_componentLinearization.end();)
     {
-        it = slot(it->second).evaluated ? std::next(it) : m_componentLinearization.erase(it);
+        it = slot(it->second).linearized ? std::next(it) : m_componentLinearization.erase(it);
     }
 }
 
@@ -243,7 +324,7 @@ core::MultiVecDerivId Program::materialize(const Field& f)
 {
     run(f.node());
     Slot& s = slot(f.node().get());
-    if (s.derivW.getDefaultId().isNull() && !s.allocated)
+    if (s.derivW.isNull() && !s.allocated)
     {
         const auto readId = s.deriv;
         allocate(*f.node(), s);
@@ -296,6 +377,7 @@ void Program::apply(const LinOp& op, core::MultiVecDerivId in, core::MultiVecDer
 void Program::linearize(const LinOp& op)
 {
     if (op.isZero()) return;
+    updateUsage();
     std::unordered_set<const Node*> dependsOnSeed { op.seed().get() };
     for (const Node* n : topologicalOrder({op.output()}, true))
     {
@@ -309,7 +391,7 @@ void Program::linearize(const LinOp& op)
             dependsOnSeed.insert(n);
             continue;
         }
-        if (!slot(n).evaluated)
+        if (!slot(n).evaluated && !isFused(*n)) // a fused node is computed by its sum
         {
             if (n->linearization) ensureLinearized(n->linearization.get());
             execute(*n);
@@ -325,9 +407,11 @@ void Program::run(const NodePtr& root)
 {
     // TODO: execute independent tasks in parallel with a TaskScheduler (the DAG gives the
     // dependencies: inputs + linearization)
+    updateUsage();
     for (const Node* n : topologicalOrder({root}, true))
     {
         if (slot(n).evaluated) continue;
+        if (n != root.get() && isFused(*n)) continue; // computed by its sum, in the vector of the sum
         if (n->linearization)
         {
             ensureLinearized(n->linearization.get());
@@ -340,7 +424,7 @@ void Program::ensureLinearized(const Node* lin)
 {
     const auto key = componentKey(*lin);
     const auto it = m_componentLinearization.find(key);
-    if (slot(lin).evaluated && it != m_componentLinearization.end() && it->second == lin)
+    if (slot(lin).linearized && it != m_componentLinearization.end() && it->second == lin)
     {
         return; // the component holds the right linearization
     }
@@ -348,17 +432,31 @@ void Program::ensureLinearized(const Node* lin)
     {
         ensureLinearized(lin->linearization.get());
     }
-    execute(*lin);
+    execute(*lin, true);
 }
 
 void Program::allocate(const Node& node, Slot& s)
 {
     if (!s.allocated)
     {
-        if (node.space == Space::Point)
-            m_vop.v_realloc(s.pointW, false, true); // propagate: also on the mapped states
-        else
-            m_vop.v_realloc(s.derivW, false, true);
+        // only on the states the value lives on: each state gives its own free index
+        for (auto* state : node.states)
+        {
+            if (node.space == Space::Point)
+            {
+                core::VecCoordId id(core::VecCoordId::V_FIRST_DYNAMIC_INDEX);
+                state->vAvail(&m_mparams, id);
+                state->vAlloc(&m_mparams, id);
+                s.pointW.setId(state, id);
+            }
+            else
+            {
+                core::VecDerivId id(core::VecDerivId::V_FIRST_DYNAMIC_INDEX);
+                state->vAvail(&m_mparams, id);
+                state->vAlloc(&m_mparams, id);
+                s.derivW.setId(state, id);
+            }
+        }
         s.allocated = true;
     }
     // the node computes its value in its own vector (even if it was read from a variable before)
@@ -367,12 +465,13 @@ void Program::allocate(const Node& node, Slot& s)
     s.bound = false;
 }
 
-void Program::execute(const Node& n)
+void Program::execute(const Node& n, bool forLinearization)
 {
     Slot& out = slot(&n);
 
-    // value already stored in a variable by an assignment
-    if (const auto it = m_storedIn.find(&n); it != m_storedIn.end())
+    // value already stored in a variable by an assignment (reading it does not linearize the
+    // component: the node is then executed)
+    if (const auto it = m_storedIn.find(&n); !forLinearization && it != m_storedIn.end())
     {
         const Node& var = *it->second;
         if (!slot(&var).evaluated) execute(var);
@@ -456,17 +555,46 @@ void Program::execute(const Node& n)
             {
                 throw std::logic_error("expression: points cannot be summed");
             }
-            // TODO(fusion): let accumulating producers (Pullback, Gradient, ...) write directly
-            // into the vector of the sum instead of their own
             allocate(n, out);
             clear();
-            for (const auto& term : n.inputs)
             {
-                const Slot& t = slot(term.get());
-                for (auto* state : term->states)
+                // The fused terms add their value directly into the vector of the sum
+                type::vector<bool> fused(n.inputs.size());
+                for (std::size_t i = 0; i < n.inputs.size(); ++i) fused[i] = isFused(*n.inputs[i]);
+
+                // addForce adds forces, i.e. -gradients: add all of them first, then negate once
+                bool hasForces = false;
+                for (std::size_t i = 0; i < n.inputs.size(); ++i)
                 {
-                    const auto id = out.derivW.getId(state);
-                    state->vOp(&mp, id, id, t.deriv.getId(state), 1.0);
+                    if (fused[i] && n.inputs[i]->op == Op::Gradient)
+                    {
+                        executeFused(*n.inputs[i], out.derivW);
+                        hasForces = true;
+                    }
+                }
+                if (hasForces)
+                {
+                    for (auto* state : n.states)
+                    {
+                        const auto id = out.derivW.getId(state);
+                        state->vOp(&mp, id, core::ConstVecId::null(), id, -1.0);
+                    }
+                }
+                for (std::size_t i = 0; i < n.inputs.size(); ++i)
+                {
+                    if (fused[i] && n.inputs[i]->op != Op::Gradient) executeFused(*n.inputs[i], out.derivW);
+                }
+
+                // the other terms were computed in their own vectors
+                for (std::size_t i = 0; i < n.inputs.size(); ++i)
+                {
+                    if (fused[i]) continue;
+                    const Slot& t = slot(n.inputs[i].get());
+                    for (auto* state : n.inputs[i]->states)
+                    {
+                        const auto id = out.derivW.getId(state);
+                        state->vOp(&mp, id, id, t.deriv.getId(state), 1.0);
+                    }
                 }
             }
             break;
@@ -499,8 +627,17 @@ void Program::execute(const Node& n)
             {
                 state->vOp(&mp, out.derivW.getId(state), in(0).deriv.getId(state));
             }
-            MappingGraphMechanicalOperations mop(&mp, m_context.mappingGraph().getRootNode());
-            mop.projectResponse(m_context.mappingGraph(), out.derivW);
+            // the constraints on the states of the field (the vector exists only on these states)
+            mp.setDx(out.derivW);
+            m_context.mappingGraph().algorithms.traverse_([&](core::behavior::BaseProjectiveConstraintSet& constraint)
+            {
+                const auto& states = constraint.getMechanicalStates();
+                if (std::all_of(states.begin(), states.end(),
+                                [&](auto* state) { return !out.derivW.getId(state).isNull(); }))
+                {
+                    constraint.projectResponse(&mp, out.derivW);
+                }
+            });
             break;
         }
 
@@ -516,35 +653,29 @@ void Program::execute(const Node& n)
             n.mapping->applyJ(&mp, out.derivW, in(1).deriv);
             break;
 
-        case Op::Pullback:
-            allocate(n, out);
-            clear();
-            n.mapping->applyJT(&mp, out.derivW, in(1).deriv);
-            break;
-
         case Op::PreparePullbackDerivative:
             n.mapping->updateK(&mp, in(1).deriv);
             break;
-
-        case Op::PullbackDerivative:
-            allocate(n, out);
-            clear();
-            mp.setDx(in(2).deriv);
-            mp.setF(in(1).deriv); // some mappings read the cotangent from mparams instead of the argument
-            mp.setKFactor(1);
-            n.mapping->applyDJT(&mp, out.derivW, in(1).deriv);
-            break;
-
-        // ---- scalar function ops: SOFA computes -g and its derivative ----
 
         case Op::Value:
             out.scalar = n.scalarFunction->getPotentialEnergy(&mp, in(0).point);
             break;
 
+        // ---- ops whose component method adds to its output (see accumulate) ----
+
+        case Op::Pullback:
+        case Op::PullbackDerivative:
+        case Op::GradientDerivative:
+        case Op::MetricProduct:
+            allocate(n, out);
+            clear();
+            accumulate(n, out.derivW);
+            break;
+
         case Op::Gradient:
             allocate(n, out);
             clear();
-            n.scalarFunction->addForce(&mp, out.derivW, in(0).point, in(1).deriv);
+            accumulate(n, out.derivW); // the force, -g
             // TODO(fusion): absorb this negation into the consumers (e.g. Scale(-1, Gradient))
             for (auto* state : n.states)
             {
@@ -552,30 +683,12 @@ void Program::execute(const Node& n)
                 state->vOp(&mp, id, core::ConstVecId::null(), id, -1.0);
             }
             break;
-
-        case Op::GradientDerivative:
-            allocate(n, out);
-            clear();
-            // a dg/dy t + b dg/dr t = -(a K t + b B t), with K = df/dy and B = df/dr
-            mp.setKFactor(-n.factor);
-            mp.setBFactor(-n.factor2);
-            n.scalarFunction->addDForce(&mp, out.derivW, in(2).deriv, in(0).point, in(1).deriv);
-            break;
-
-        // ---- metric ops ----
-
-        case Op::MetricProduct:
-            allocate(n, out);
-            clear();
-            // TODO: BaseMass has no point argument: the metric is evaluated at the current state
-            mp.setDx(in(1).deriv);
-            n.metric->addMDx(&mp, out.derivW, 1.0);
-            break;
     }
 
     out.evaluated = true;
     if (isLinearizationOp(n.op))
     {
+        out.linearized = true;
         m_componentLinearization[componentKey(n)] = &n;
     }
 }
@@ -613,12 +726,41 @@ std::string Program::describe(const LinOp& op)
 namespace
 {
 
-/// Atomic operations of the lowering of a node (must mirror Program::execute).
-type::vector<std::string> atomicOperations(const Node& n, const std::function<std::string(const NodePtr&)>& name,
-                                           const std::string& out)
+/// Component call of an op whose method adds to its output (must mirror Program::accumulate).
+std::string accumulatingCall(const Node& n, const std::function<std::string(const NodePtr&)>& name,
+                             const std::string& out)
 {
     const auto in = [&](std::size_t i) { return name(n.inputs[i]); };
-    const auto component = [&](const core::objectmodel::Base* c) { return FormulaWriter::componentName(c); };
+    const auto component = [](const core::objectmodel::Base* c) { return FormulaWriter::componentName(c); };
+    const auto num = FormulaWriter::number;
+
+    switch (n.op)
+    {
+        case Op::Pullback:
+            return component(n.mapping) + ".applyJT(out: " + out + ", in: " + in(1) + ")";
+        case Op::PullbackDerivative:
+            return component(n.mapping) + ".applyDJT(out: " + out + ", childForce: " + in(1) + ")   with dx = "
+                   + in(2) + ", f = " + in(1) + ", kFactor = 1";
+        case Op::Gradient:
+            return component(n.scalarFunction) + ".addForce(f: " + out + ", x: " + in(0) + ", v: " + in(1)
+                   + ")   adds the force, i.e. -gradient";
+        case Op::GradientDerivative:
+            return component(n.scalarFunction) + ".addDForce(df: " + out + ", dx: " + in(2) + ", x: " + in(0)
+                   + ", v: " + in(1) + ")   with kFactor = " + num(-n.factor) + ", bFactor = " + num(-n.factor2);
+        case Op::MetricProduct:
+            return component(n.metric) + ".addMDx(f: " + out + ", factor: 1)   with dx = " + in(1);
+        default:
+            return "?";
+    }
+}
+
+/// Atomic operations of the lowering of a node (must mirror Program::execute). @p fused are the
+/// terms of sums computed directly in the vector of their sum.
+type::vector<std::string> atomicOperations(const Node& n, const std::function<std::string(const NodePtr&)>& name,
+                                           const std::string& out, const std::unordered_set<const Node*>& fused)
+{
+    const auto in = [&](std::size_t i) { return name(n.inputs[i]); };
+    const auto component = [](const core::objectmodel::Base* c) { return FormulaWriter::componentName(c); };
     const auto num = FormulaWriter::number;
 
     switch (n.op)
@@ -643,7 +785,24 @@ type::vector<std::string> atomicOperations(const Node& n, const std::function<st
                 return { out + " = " + terms };
             }
             type::vector<std::string> ops { "resetVec(" + out + ")" };
-            for (std::size_t i = 0; i < n.inputs.size(); ++i) ops.push_back("vOp(" + out + " += " + in(i) + ")");
+            bool hasForces = false;
+            for (const auto& t : n.inputs)
+            {
+                if (fused.contains(t.get()) && t->op == Op::Gradient)
+                {
+                    ops.push_back(accumulatingCall(*t, name, out));
+                    hasForces = true;
+                }
+            }
+            if (hasForces) ops.push_back("vOp(" + out + " = -" + out + ")");
+            for (const auto& t : n.inputs)
+            {
+                if (fused.contains(t.get()) && t->op != Op::Gradient) ops.push_back(accumulatingCall(*t, name, out));
+            }
+            for (const auto& t : n.inputs)
+            {
+                if (!fused.contains(t.get())) ops.push_back("vOp(" + out + " += " + name(t) + ")");
+            }
             return ops;
         }
         case Op::Scale:
@@ -653,36 +812,24 @@ type::vector<std::string> atomicOperations(const Node& n, const std::function<st
             return { "vOp(" + out + " = " + in(0) + " + " + in(1) + ")" };
         case Op::Project:
             return { "vOp(" + out + " = " + in(0) + ")",
-                     "projectResponse(" + out + ")   [all the projective constraints of the mapping graph]" };
+                     "projectResponse(" + out + ")   [the projective constraints on the states of " + out + "]" };
 
         case Op::Map:
             return { component(n.mapping) + ".apply(out: " + out + ", in: " + in(0) + ")" };
         case Op::Pushforward:
             return { component(n.mapping) + ".applyJ(out: " + out + ", in: " + in(1) + ")" };
-        case Op::Pullback:
-            return { "resetVec(" + out + ")",
-                     component(n.mapping) + ".applyJT(out: " + out + ", in: " + in(1) + ")" };
         case Op::PreparePullbackDerivative:
             return { component(n.mapping) + ".updateK(childForce: " + in(1) + ")" };
-        case Op::PullbackDerivative:
-            return { "resetVec(" + out + ")",
-                     component(n.mapping) + ".applyDJT(out: " + out + ", childForce: " + in(1) + ")   with dx = "
-                         + in(2) + ", f = " + in(1) + ", kFactor = 1" };
-
         case Op::Value:
             return { out + " = " + component(n.scalarFunction) + ".getPotentialEnergy(x: " + in(0) + ")" };
-        case Op::Gradient:
-            return { "resetVec(" + out + ")",
-                     component(n.scalarFunction) + ".addForce(f: " + out + ", x: " + in(0) + ", v: " + in(1)
-                         + ")   adds the force, i.e. -gradient",
-                     "vOp(" + out + " = -" + out + ")" };
+
+        case Op::Pullback:
+        case Op::PullbackDerivative:
         case Op::GradientDerivative:
-            return { "resetVec(" + out + ")",
-                     component(n.scalarFunction) + ".addDForce(df: " + out + ", dx: " + in(2) + ", x: " + in(0)
-                         + ", v: " + in(1) + ")   with kFactor = " + num(-n.factor) + ", bFactor = " + num(-n.factor2) };
         case Op::MetricProduct:
-            return { "resetVec(" + out + ")",
-                     component(n.metric) + ".addMDx(f: " + out + ", factor: 1)   with dx = " + in(1) };
+            return { "resetVec(" + out + ")", accumulatingCall(n, name, out) };
+        case Op::Gradient:
+            return { "resetVec(" + out + ")", accumulatingCall(n, name, out), "vOp(" + out + " = -" + out + ")" };
     }
     return { "?" };
 }
@@ -698,9 +845,48 @@ bool isComponentCall(const std::string& op)
     return false;
 }
 
-std::string executionPlanOf(const NodePtr& root, const std::string& rootName, const NodePtr& seed)
+std::string executionPlanOf(const NodePtr& root, const std::string& rootName, const NodePtr& seed, const Graph& graph)
 {
-    FormulaWriter writer(root, FormulaWriter::Naming::All, rootName);
+    const auto usage = graph.usage();
+    const auto order = topologicalOrder({root}, true);
+
+    // Steps of the evaluation by a new Program (mirrors Program::run and ensureLinearized):
+    // - a node fusable into its sum is skipped: its sum computes it, in the vector of the sum;
+    // - a linearization not done yet is executed just before the node needing it.
+    std::unordered_set<const Node*> done, fused;
+    type::vector<const Node*> steps;
+    std::function<void(const Node*)> executeNode;
+    std::function<void(const Node*)> ensureLinearized = [&](const Node* lin)
+    {
+        if (done.contains(lin)) return;
+        if (lin->linearization) ensureLinearized(lin->linearization.get());
+        executeNode(lin);
+    };
+    executeNode = [&](const Node* n)
+    {
+        if (n->op == Op::Sum && n->isField())
+        {
+            for (const auto& t : n->inputs)
+            {
+                if (done.contains(t.get()) || !fusableIntoSum(*t, usage)) continue;
+                if (t->linearization) ensureLinearized(t->linearization.get());
+                fused.insert(t.get());
+                done.insert(t.get());
+            }
+        }
+        done.insert(n);
+        steps.push_back(n);
+    };
+    for (const Node* n : order)
+    {
+        if (done.contains(n)) continue;
+        if (n != root.get() && fusableIntoSum(*n, usage)) continue;
+        if (n->linearization) ensureLinearized(n->linearization.get());
+        executeNode(n);
+    }
+
+    FormulaWriter writer(root, FormulaWriter::Naming::All, rootName,
+                         [&](const Node* n) { return fused.contains(n); });
     const auto name = [&](const NodePtr& n) -> std::string
     {
         if (const auto* s = writer.nameOf(n.get())) return *s;
@@ -708,8 +894,6 @@ std::string executionPlanOf(const NodePtr& root, const std::string& rootName, co
         if (n->op == Op::Constant) return FormulaWriter::number(n->factor);
         return "?";
     };
-
-    const auto order = topologicalOrder({root}, true);
 
     // inputs of the computation
     std::string inputs;
@@ -734,13 +918,14 @@ std::string executionPlanOf(const NodePtr& root, const std::string& rootName, co
     oss << "  inputs: " << inputs << "\n";
 
     std::unordered_map<const Node*, int> stepOf;
-    int step = 0, calls = 0;
-    for (const Node* n : order)
+    int step = 0, calls = 0, vectors = 0;
+    for (const Node* n : steps)
     {
         if (n->op == Op::Variable || n->op == Op::Constant) continue;
         stepOf[n] = ++step;
 
         const auto* named = writer.nameOf(n);
+        if (named && n->op != Op::Join) ++vectors;
         std::string header = named ? *named + " = " + writer.definition(*n) : writer.definition(*n);
         if (n->linearization && stepOf.contains(n->linearization.get()))
         {
@@ -748,13 +933,13 @@ std::string executionPlanOf(const NodePtr& root, const std::string& rootName, co
         }
         oss << (dependsOnSeed.contains(n) ? " *" : "  ") << std::setw(3) << step << ". " << header << "\n";
 
-        for (const auto& op : atomicOperations(*n, name, named ? *named : std::string()))
+        for (const auto& op : atomicOperations(*n, name, named ? *named : std::string(), fused))
         {
             oss << "         " << op << "\n";
             if (isComponentCall(op)) ++calls;
         }
     }
-    oss << "  " << step << " steps, " << calls << " component calls";
+    oss << "  " << step << " steps, " << calls << " component calls, " << vectors << " vectors";
     if (seed) oss << " ; '*': re-executed at each application of the operator";
     oss << "\n";
     return oss.str();
@@ -764,19 +949,19 @@ std::string executionPlanOf(const NodePtr& root, const std::string& rootName, co
 
 std::string Program::executionPlan(const Scalar& s, const std::string& name)
 {
-    return executionPlanOf(s.node(), name, nullptr);
+    return executionPlanOf(s.node(), name, nullptr, *s.graph());
 }
 
 std::string Program::executionPlan(const Field& f, const std::string& name)
 {
-    return executionPlanOf(f.node(), name, nullptr);
+    return executionPlanOf(f.node(), name, nullptr, *f.graph());
 }
 
 std::string Program::executionPlan(const LinOp& op, const std::string& name)
 {
     const std::string lhs = name + "(" + (op.seed() ? FormulaWriter::variableName(*op.seed()) : std::string("t")) + ")";
     if (op.isZero()) return "Execution plan of " + lhs + ": nothing (zero operator)\n";
-    return executionPlanOf(op.output(), lhs, op.seed());
+    return executionPlanOf(op.output(), lhs, op.seed(), *op.graph());
 }
 
 }  // namespace sofa::simulation::expression

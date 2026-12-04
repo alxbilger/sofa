@@ -29,6 +29,7 @@
 #include <memory>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 
 /**
  * @file Expression.h
@@ -204,6 +205,23 @@ public:
     NodePtr substitute(const NodePtr& root, const std::map<const Node*, NodePtr>& substitutions);
 
     [[nodiscard]] std::size_t size() const { return m_nodes.size(); }
+
+    /// How a node is used by the nodes in use (see usage()).
+    struct Usage
+    {
+        std::size_t nbConsumers { 0 };    ///< number of input edges coming from nodes in use
+        const Node* consumer { nullptr }; ///< one of these nodes (the only one if nbConsumers == 1)
+    };
+
+    /**
+     * @brief Consumers of each node, among the nodes in use.
+     *
+     * The graph keeps every node it has built (hash-consing), including the intermediate ones the
+     * builders dropped (e.g. a + b, before it is flattened into a + b + c). A node is in use if a
+     * handle outside the graph refers to it (an expression, a variable of a Context, an operator),
+     * or if a node in use refers to it (as an input or as its linearization).
+     */
+    [[nodiscard]] std::unordered_map<const Node*, Usage> usage() const;
 
 private:
     NodePtr make(Node&& proto);

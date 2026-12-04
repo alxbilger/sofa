@@ -23,6 +23,7 @@
 
 #include <sofa/simulation/expression/Expression.h>
 
+#include <functional>
 #include <set>
 #include <unordered_map>
 
@@ -88,7 +89,9 @@ class SOFA_SIMULATION_CORE_API FormulaWriter
 public:
     enum class Naming { Shared, All };
 
-    FormulaWriter(const NodePtr& root, Naming naming, const std::string& rootName = {});
+    /// @param inlined nodes never named (printed inline), e.g. those without a vector of their own
+    FormulaWriter(const NodePtr& root, Naming naming, const std::string& rootName = {},
+                  std::function<bool(const Node*)> inlined = {});
 
     /// Name of a node, or nullptr if it is printed inline.
     [[nodiscard]] const std::string* nameOf(const Node* n) const;
@@ -123,6 +126,7 @@ private:
 
     const Node* m_root;
     Naming m_naming;
+    std::function<bool(const Node*)> m_inlined;
     std::unordered_map<const Node*, int> m_uses;
     std::unordered_map<const Node*, std::string> m_names;
     std::set<std::string> m_used;

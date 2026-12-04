@@ -181,6 +181,46 @@ NodePtr Graph::make(Node&& proto)
     return node;
 }
 
+std::unordered_map<const Node*, Graph::Usage> Graph::usage() const
+{
+    // references held by the nodes of the graph
+    std::unordered_map<const Node*, long> internalReferences;
+    for (const auto& [key, node] : m_nodes)
+    {
+        for (const auto& input : node->inputs) ++internalReferences[input.get()];
+        if (node->linearization) ++internalReferences[node->linearization.get()];
+    }
+
+    // nodes in use: referred to from outside the graph (the table holds one reference), and
+    // everything they refer to
+    std::unordered_set<const Node*> inUse;
+    std::vector<const Node*> stack;
+    for (const auto& [key, node] : m_nodes)
+    {
+        if (node.use_count() - 1 > internalReferences[node.get()]) stack.push_back(node.get());
+    }
+    while (!stack.empty())
+    {
+        const Node* n = stack.back();
+        stack.pop_back();
+        if (!inUse.insert(n).second) continue;
+        for (const auto& input : n->inputs) stack.push_back(input.get());
+        if (n->linearization) stack.push_back(n->linearization.get());
+    }
+
+    std::unordered_map<const Node*, Usage> usage;
+    for (const Node* n : inUse)
+    {
+        for (const auto& input : n->inputs)
+        {
+            auto& u = usage[input.get()];
+            ++u.nbConsumers;
+            u.consumer = n;
+        }
+    }
+    return usage;
+}
+
 NodePtr Graph::variable(Space space, const StateList& states, const std::string& name)
 {
     Node n;

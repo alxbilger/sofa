@@ -52,8 +52,9 @@ std::string FormulaWriter::number(SReal value)
     return oss.str();
 }
 
-FormulaWriter::FormulaWriter(const NodePtr& root, Naming naming, const std::string& rootName)
-    : m_root(root.get()), m_naming(naming)
+FormulaWriter::FormulaWriter(const NodePtr& root, Naming naming, const std::string& rootName,
+                             std::function<bool(const Node*)> inlined)
+    : m_root(root.get()), m_naming(naming), m_inlined(std::move(inlined))
 {
     const auto order = topologicalOrder({root}, naming == Naming::All);
     for (const Node* n : order)
@@ -113,6 +114,8 @@ std::string FormulaWriter::unique(std::string name)
 
 void FormulaWriter::nameIfNeeded(const Node& n)
 {
+    if (m_inlined && m_inlined(&n)) return;
+
     const auto singleState = [&]() -> std::string
     {
         return n.states.size() == 1 ? n.states.front()->getName() : std::string();

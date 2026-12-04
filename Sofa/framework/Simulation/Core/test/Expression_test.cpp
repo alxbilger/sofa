@@ -56,9 +56,11 @@ public:
     SOFA_CLASS(QuadraticFunction, SOFA_TEMPLATE(core::behavior::ForceField, DataTypes1D));
 
     SReal a { 1 }, p { 0 }, d { 0 };
+    int nbAddForce { 0 };
 
     void addForce(const core::MechanicalParams*, DataVecDeriv& f, const DataVecCoord& x, const DataVecDeriv& v) override
     {
+        ++nbAddForce;
         auto F = helper::getWriteAccessor(f);
         const auto X = helper::getReadAccessor(x);
         const auto V = helper::getReadAccessor(v);
@@ -115,6 +117,7 @@ protected:
 
     simulation::Node::SPtr root;
     MechanicalObject1D::SPtr moX, moY;
+    QuadraticFunction::SPtr forceX; ///< psi1
     simulation::MappingGraph mappingGraph;
     core::MechanicalParams mparams { *core::ExecParams::defaultInstance() };
 
@@ -132,6 +135,7 @@ protected:
         psi1->setName("psi1");
         psi1->a = a; psi1->p = p; psi1->d = d;
         nodeX->addObject(psi1);
+        forceX = psi1;
 
         moY = core::objectmodel::New<MechanicalObject1D>();
         moY->setName("y");
@@ -282,10 +286,64 @@ TEST_F(ExpressionTest, ExecutionPlanThroughAMapping)
     EXPECT_TRUE(contains(" *  3. dx_y = J_phi(x) dx   (uses the linearization of step 1)\n"
                          "         phi.applyJ(out: dx_y, in: dx)\n"));
     EXPECT_TRUE(contains("psi2.addDForce(df: c1, dx: dx_y, x: y, v: zero_y)   with kFactor = -1, bFactor = 0\n"));
-    EXPECT_TRUE(contains("    7. prepare dJ_phi(x)^T[g_psi2]   (uses the linearization of step 1)\n"
+    EXPECT_TRUE(contains("    6. prepare dJ_phi(x)^T[g_psi2]   (uses the linearization of step 1)\n"
                          "         phi.updateK(childForce: g_psi2)\n"));
-    EXPECT_TRUE(contains("12 steps, 9 component calls"));
+
+    // the three terms of the sum add their value directly into its vector (fusion)
+    EXPECT_TRUE(contains(" *  9. H(dx) = J_phi(x)^T c1 + dJ_phi(x)^T[g_psi2] dx + hess psi1(x) dx\n"
+                         "         resetVec(H(dx))\n"
+                         "         phi.applyJT(out: H(dx), in: c1)\n"
+                         "         phi.applyDJT(out: H(dx), childForce: g_psi2)   with dx = dx, f = g_psi2, kFactor = 1\n"
+                         "         psi1.addDForce(df: H(dx), dx: dx, x: x, v: zero_x)   with kFactor = -1, bFactor = 0\n"));
+    EXPECT_TRUE(contains("9 steps, 9 component calls, 8 vectors"));
     std::cout << plan;
+}
+
+TEST_F(ExpressionTest, VectorsAreAllocatedOnlyOnTheStatesOfTheirValue)
+{
+    // number of tangent/cotangent vectors allocated in a state (they are allocated contiguously)
+    const auto nbVectors = [](MechanicalObject1D& mo)
+    {
+        core::VecDerivId id(core::VecDerivId::V_FIRST_DYNAMIC_INDEX);
+        mo.vAvail(core::ExecParams::defaultInstance(), id);
+        return id.index;
+    };
+    const auto onX = nbVectors(*moX);
+    const auto onY = nbVectors(*moY);
+
+    expr::Context ctx(mappingGraph);
+    const auto x = ctx.point();
+    const auto g = expr::grad(ctx.potential(x), x); // g = J_phi(x)^T grad psi2(y) + grad psi1(x)
+    {
+        expr::Program program(ctx);
+        program.squaredNorm(g);
+
+        // on X: the zero rate of psi1, and g (both terms are added directly into it)
+        EXPECT_EQ(nbVectors(*moX) - onX, 2u);
+        // on Y: the zero rate of psi2, and grad psi2(y)
+        EXPECT_EQ(nbVectors(*moY) - onY, 2u);
+    }
+
+    // freed with the program
+    EXPECT_EQ(nbVectors(*moX), onX);
+    EXPECT_EQ(nbVectors(*moY), onY);
+}
+
+TEST_F(ExpressionTest, AGradientAddedIntoASumStillLinearizesItsComponent)
+{
+    expr::Context ctx(mappingGraph);
+    const auto x = ctx.point();
+    const auto g = expr::grad(ctx.potential(x), x);
+    const auto H = expr::grad(g, x);
+
+    expr::Program program(ctx);
+    program.squaredNorm(g); // grad psi1(x) is added directly into g: it has no vector of its own
+    const int nbAddForce = forceX->nbAddForce;
+
+    // hess psi1(x) needs psi1 linearized at x: the call of addForce for g did it
+    const SReal Hv = std::sqrt(program.squaredNorm(H(ctx.tangent("v"))));
+    EXPECT_EQ(forceX->nbAddForce, nbAddForce);
+    EXPECT_NEAR(Hv, std::abs((a + b * 4 * x0 * x0 + b * (x0 * x0 - q) * 2) * r0), 1e-12);
 }
 
 TEST_F(ExpressionTest, FormulasThroughAMapping)

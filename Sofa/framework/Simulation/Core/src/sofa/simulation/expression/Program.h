@@ -43,7 +43,12 @@ class LinearSystem;
  *   writes that vector;
  * - a variable created with Context::newPoint / newTangent owns a vector, allocated (to zero)
  *   on first use and kept until the Program is destroyed;
- * - every other node owns a temporary vector.
+ * - every other node owns a temporary vector, allocated only on the states it lives on.
+ *
+ * Fusion: the component methods (addForce, addDForce, applyJT, applyDJT, addMDx) add to their
+ * output. A term used only by a Sum is not computed in its own vector: its component call adds
+ * directly into the vector of the sum. Only the terms used by no other node in use (see
+ * Graph::usage) are fused, so that fusion never calls a component more often.
  *
  * assign(variable, value) is the only way to change the state of the computation. When the
  * variable is bound to the scene, the value is also pushed forward to the mapped states, so that
@@ -66,7 +71,7 @@ class LinearSystem;
  *
  * Not in this sketch (hooks are marked TODO in the implementation):
  * - parallel execution of independent tasks with a TaskScheduler
- * - fusion passes (accumulate terms of a Sum in place, absorb Scale(-1) into addForce)
+ * - other fusions (absorb Scale(-1) into addForce, Scale into the factors of the calls)
  * - reuse of the vectors of dead nodes
  */
 class SOFA_SIMULATION_CORE_API Program
@@ -124,11 +129,25 @@ private:
         SReal scalar { 0 };
         bool allocated { false };              ///< pointW/derivW owned by the Program
         bool bound { false };                  ///< the value is stored in a vector of the scene
-        bool evaluated { false };
+        bool evaluated { false };              ///< the value is up to date
+        bool linearized { false };             ///< the component holds the linearization of this node
     };
 
     void run(const NodePtr& root);
-    void execute(const Node& node);
+    /// Compute the value of @p node (or, with @p forLinearization, only call its component).
+    void execute(const Node& node, bool forLinearization = false);
+
+    /// out += value of @p node, for the ops whose component method adds to its output
+    /// (for a Gradient, out += force = -gradient).
+    void accumulate(const Node& node, core::MultiVecDerivId out);
+
+    /// Is @p node computed by the Sum using it, directly in the vector of the sum?
+    bool isFused(const Node& node);
+
+    /// Execute a fused term: its component call adds into @p out, the vector of its sum.
+    void executeFused(const Node& node, core::MultiVecDerivId out);
+
+    void updateUsage();
     void ensureLinearized(const Node* linearization);
     Slot& slot(const Node* node) { return m_slots[node]; }
     void allocate(const Node& node, Slot& s);
@@ -151,6 +170,7 @@ private:
     common::VectorOperations m_vop;
 
     std::unordered_map<const Node*, Slot> m_slots;
+    std::unordered_map<const Node*, Graph::Usage> m_usage; ///< consumers of the nodes in use
     std::map<const Node*, Context::Binding> m_overrides; ///< bindings of the seeds in apply()
 
     /// value -> variable holding it (set by assign)
