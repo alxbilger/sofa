@@ -186,23 +186,22 @@ void LinearSystem::assemble()
 {
     if (m_op.isZero()) return;
 
-    // evaluate the linearization (forces, maps, geometric stiffness) at the current state
+    // the components hold the linearization: forces, mappings, geometric stiffness
     m_program.linearize(m_op);
 
     core::MechanicalParams mp(m_program.m_mparams);
     if (m_point)
     {
-        const auto& s = m_program.slot(m_point);
-        if (!s.bound)
+        const auto point = m_program.bindingOf(*m_point);
+        if (!point || !point->scene)
         {
-            throw std::logic_error("expression: the operator is linearized at a point which is not stored in the "
-                                   "scene: assign it to a variable bound to the scene first");
+            throw std::logic_error("expression: the operator is linearized at a point which is not a variable of the scene");
         }
-        mp.setX(s.point);
+        mp.setX(point->point);
     }
-    if (m_rate && m_program.slot(m_rate).bound)
+    if (m_rate)
     {
-        mp.setV(m_program.slot(m_rate).deriv);
+        if (const auto rate = m_program.bindingOf(*m_rate); rate && rate->scene) mp.setV(rate->deriv);
     }
 
     // the mappings read the cotangent of their geometric stiffness in the force vector of
@@ -210,10 +209,10 @@ void LinearSystem::assemble()
     const core::MultiVecDerivId force = core::vec_id::write_access::force;
     for (const Node* c : m_mappingCotangents)
     {
-        const auto& s = m_program.slot(c);
+        const auto& kept = m_program.m_exported.at(c);
         for (auto* state : c->states)
         {
-            state->vOp(&mp, force.getId(state), core::ConstVecId::null(), s.deriv.getId(state), -1.0);
+            state->vOp(&mp, force.getId(state), core::ConstVecId::null(), kept.deriv.getId(state), -1.0);
         }
     }
 
@@ -226,15 +225,12 @@ void LinearSystem::assemble()
 
 void LinearSystem::solve(const Field& rhs, const Field& solution)
 {
-    const Node& var = *solution.node();
-    if (var.op != Op::Variable || var.space != Space::Tangent)
+    if (solution.node()->op != Op::Variable || solution.space() != Space::Tangent)
     {
         throw std::logic_error("expression: the solution of a linear system must be a tangent variable");
     }
-
-    const auto b = m_program.materialize(rhs);
-    m_program.run(solution.node());
-    const auto u = m_program.slot(&var).derivW;
+    const auto b = m_program.vectorOf(rhs);
+    const auto u = m_program.vectorOf(solution);
 
     auto* system = m_solver->getLinearSystem();
     system->setSystemSolution(u);
@@ -242,8 +238,7 @@ void LinearSystem::solve(const Field& rhs, const Field& solution)
     m_solver->solveSystem();
     system->dispatchSystemSolution(u);
 
-    m_program.store(var, m_program.slot(&var)); // propagates to the mapped states if bound
-    m_program.written(var);
+    m_program.written(*solution.node());
 }
 
 }  // namespace sofa::simulation::expression

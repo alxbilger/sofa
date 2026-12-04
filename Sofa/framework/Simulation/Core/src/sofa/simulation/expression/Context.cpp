@@ -25,6 +25,7 @@
 #include <sofa/core/behavior/BaseForceField.h>
 #include <sofa/core/behavior/BaseMass.h>
 #include <sofa/core/behavior/BaseMechanicalState.h>
+#include <sofa/core/behavior/BaseProjectiveConstraintSet.h>
 #include <sofa/simulation/MappingGraph.h>
 
 #include <algorithm>
@@ -41,6 +42,18 @@ StateList sortUnique(StateList states)
     states.erase(std::unique(states.begin(), states.end()), states.end());
     return states;
 }
+
+/// The components of the mapping graph the expressions are built from.
+type::vector<const core::objectmodel::Base*> componentsOf(const MappingGraph& graph)
+{
+    type::vector<const core::objectmodel::Base*> components;
+    for (auto* state : graph.getMainMechanicalStates()) components.push_back(state);
+    graph.algorithms.traverseTopDown_([&](core::BaseMapping& mapping) { components.push_back(&mapping); });
+    graph.algorithms.traverse_([&](core::behavior::BaseForceField& psi) { components.push_back(&psi); });
+    graph.algorithms.traverse_([&](core::behavior::BaseMass& mu) { components.push_back(&mu); });
+    graph.algorithms.traverse_([&](core::behavior::BaseProjectiveConstraintSet& c) { components.push_back(&c); });
+    return components;
+}
 }  // namespace
 
 Context::Context(const MappingGraph& mappingGraph)
@@ -56,6 +69,12 @@ Context::Context(const MappingGraph& mappingGraph)
         m_rootStates.push_back(state);
     }
     m_rootStates = sortUnique(m_rootStates);
+    m_components = componentsOf(mappingGraph);
+}
+
+bool Context::isUpToDate() const
+{
+    return m_mappingGraph.isBuilt() && componentsOf(m_mappingGraph) == m_components;
 }
 
 Field Context::point(const std::string& name, core::MultiVecCoordId binding)
@@ -87,6 +106,11 @@ Field Context::newPoint(const std::string& name)
 Field Context::newTangent(const std::string& name)
 {
     return { m_graph, m_graph->variable(Space::Tangent, m_rootStates, name) };
+}
+
+Field Context::newCotangent(const std::string& name)
+{
+    return { m_graph, m_graph->variable(Space::Cotangent, m_rootStates, name) };
 }
 
 Field Context::project(const Field& f)

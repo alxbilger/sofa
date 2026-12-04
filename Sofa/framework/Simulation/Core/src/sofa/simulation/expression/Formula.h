@@ -33,11 +33,8 @@ namespace sofa::simulation::expression
 /**
  * @brief Human-readable formula of an expression, in mathematical notation.
  *
- * Four views of the same DAG exist:
- * - formula():                  what is computed, for humans (this file)
- * - Program::executionPlan():   how it is computed, for humans: steps and atomic operations
- * - Expr::toString():           what is computed, node by node (the IR, for debugging the library)
- * - Program::describe():        how it is computed, task by task (for debugging the library)
+ * formula() shows what is computed. Program::plan(...).toString() shows how: the list of the
+ * component calls and vector operations.
  *
  * Example, for X --phi--> Y with scalar functions psi1 on X and psi2 on Y:
  * @code
@@ -62,6 +59,7 @@ namespace sofa::simulation::expression
  * | MetricProduct(y, t)          | M_mu(y) t                                   |
  * | Retract(x, t)                | x (+) t                                     |
  * | Project(u)                   | P u                                         |
+ * | SquaredNorm(u)               | |u|^2                                       |
  * | Join(a, b)                   | join(a, b)           (fields on different states) |
  *
  * Sub-expressions are named in the "where" clause:
@@ -78,32 +76,32 @@ SOFA_SIMULATION_CORE_API std::string formula(const Field& f, const std::string& 
 SOFA_SIMULATION_CORE_API std::string formula(const LinOp& op, const std::string& name = "A");
 
 /**
- * @brief Readable names and one-level formulas of the nodes of a DAG.
+ * @brief Readable names and one-level formulas of the nodes of expressions.
  *
- * Shared by formula() and Program::executionPlan(), so that both views use the same names.
- * With Naming::Shared, only the sub-expressions worth a name are named (see formula()). With
- * Naming::All, every computed node is named (each one is a vector of the execution).
+ * Used by formula() and by the printing of plans, so that both use the same names. With
+ * Naming::Shared, only the sub-expressions worth a name are named (see formula()). With
+ * Naming::All, every computed node is named (each one is a vector of a plan).
  */
 class SOFA_SIMULATION_CORE_API FormulaWriter
 {
 public:
     enum class Naming { Shared, All };
 
-    /// @param inlined nodes never named (printed inline), e.g. those without a vector of their own
-    FormulaWriter(const NodePtr& root, Naming naming, const std::string& rootName = {},
+    /// @param inlined nodes never named (printed inline)
+    FormulaWriter(const sofa::type::vector<NodePtr>& roots, Naming naming,
                   std::function<bool(const Node*)> inlined = {});
 
     /// Name of a node, or nullptr if it is printed inline.
     [[nodiscard]] const std::string* nameOf(const Node* n) const;
 
+    /// Name of a node, or its formula if it has no name.
+    [[nodiscard]] std::string nameOrFormula(const Node& n);
+
     /// Formula of a node, its inputs being referred to by their names (or inline).
     [[nodiscard]] std::string definition(const Node& n);
 
-    /// Named nodes other than the root, in dependency order.
-    [[nodiscard]] const sofa::type::vector<const Node*>& definitions() const { return m_definitions; }
-
-    /// "lhs = formula of the root", followed by the "where" clause.
-    [[nodiscard]] std::string print(const std::string& lhs);
+    /// "lhs = formula of root", followed by the "where" clause of the names it uses.
+    [[nodiscard]] std::string print(const Node& root, const std::string& lhs, const std::string& equals = " = ");
 
     /// Name of a component for printing (its name, or its class name if it has none).
     static std::string componentName(const core::objectmodel::Base* component);
@@ -124,13 +122,11 @@ private:
     std::string arguments(const Node& n);
     std::pair<std::string, Precedence> expression(const Node& n);
 
-    const Node* m_root;
     Naming m_naming;
     std::function<bool(const Node*)> m_inlined;
     std::unordered_map<const Node*, int> m_uses;
     std::unordered_map<const Node*, std::string> m_names;
     std::set<std::string> m_used;
-    sofa::type::vector<const Node*> m_definitions;
     std::unordered_map<std::string, int> m_counters; ///< per name prefix
 };
 

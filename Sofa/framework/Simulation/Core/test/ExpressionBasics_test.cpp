@@ -198,10 +198,10 @@ TEST_F(ExpressionBasics, BuildingExpressionsEvaluatesNothing)
     const auto H = expr::grad(g, x);
 
     expr::Program program(ctx);
-    EXPECT_EQ(program.nbExecutedTasks(), 0u); // no component was called yet
+    EXPECT_EQ(program.nbComponentCalls(), 0u); // no component was called yet
 
     program.evaluate(E);
-    EXPECT_GT(program.nbExecutedTasks(), 0u); // now it was
+    EXPECT_GT(program.nbComponentCalls(), 0u); // now they were
 }
 
 TEST_F(ExpressionBasics, EachExpressionHasASpace)
@@ -216,6 +216,7 @@ TEST_F(ExpressionBasics, EachExpressionHasASpace)
     EXPECT_EQ(x.space(), expr::Space::Point);
     EXPECT_EQ(v.space(), expr::Space::Tangent);
     EXPECT_EQ(E.node()->space, expr::Space::Scalar);
+    EXPECT_EQ(expr::squaredNorm(g).node()->space, expr::Space::Scalar);
     EXPECT_EQ(g.space(), expr::Space::Cotangent);      // a gradient is a linear form on tangents
     EXPECT_EQ(H(v).space(), expr::Space::Cotangent);   // the Hessian maps tangents to cotangents
     EXPECT_EQ(expr::retract(x, v).space(), expr::Space::Point);
@@ -346,48 +347,106 @@ TEST_F(ExpressionBasics, AnOwnedVariableStartsAtZero)
 }
 
 /*************************************************************************************
- * Caching
+ * Plans: what is computed, and when
  *************************************************************************************/
 
-TEST_F(ExpressionBasics, AValueIsComputedOnceUntilItsInputsChange)
+TEST_F(ExpressionBasics, StatementsRunTogetherComputeEachValueOnce)
+{
+    expr::Context ctx(mappingGraph);
+    const auto x = ctx.point();
+    const auto f = ctx.cotangent("f");
+    const auto g = expr::grad(ctx.potential(x), x);
+
+    expr::Program program(ctx);
+    program.assign(f, -g);
+    const auto callsForOne = program.nbComponentCalls(); // addForce of psi and of the mass
+
+    // g is used by both statements: in one run, it is computed once
+    const auto start = program.nbComponentCalls();
+    program.run({ expr::assign(f, -g), expr::evaluate(expr::squaredNorm(g)) });
+    EXPECT_EQ(program.nbComponentCalls() - start, callsForOne);
+
+    const SReal g0 = a * (x0[0] - p), g1 = a * (x0[1] - p);
+    EXPECT_NEAR(program.value(expr::squaredNorm(g)), g0 * g0 + g1 * g1, 1e-12);
+    EXPECT_NEAR(force(0), -g0, 1e-12);
+}
+
+TEST_F(ExpressionBasics, AValueIsComputedAgainAfterAnAssignmentOfItsInputs)
 {
     expr::Context ctx(mappingGraph);
     const auto x = ctx.point();
     const auto v = ctx.tangent();
-    const auto t = ctx.newTangent("t");
     const auto E = ctx.potential(x);
 
     expr::Program program(ctx);
-    program.evaluate(E);
-    auto tasks = program.nbExecutedTasks();
+    program.run({ expr::evaluate(E), expr::assign(x, expr::retract(x, v)), expr::evaluate(E + E) });
+    EXPECT_NEAR(program.value(E), energyAt(x0[0], x0[1]), 1e-12);
+    EXPECT_NEAR(program.value(E + E), 2 * energyAt(x0[0] + v0[0], x0[1] + v0[1]), 1e-12);
+}
 
-    program.evaluate(E);                       // cached
-    EXPECT_EQ(program.nbExecutedTasks(), tasks);
+TEST_F(ExpressionBasics, PlansAreCompiledOnceAndKeepTheirVectors)
+{
+    // number of tangent/cotangent vectors allocated in the state
+    const auto nbVectors = [this]
+    {
+        core::VecDerivId id(core::VecDerivId::V_FIRST_DYNAMIC_INDEX);
+        mo->vAvail(core::ExecParams::defaultInstance(), id);
+        return id.index;
+    };
+    expr::Context ctx(mappingGraph);
+    const auto x = ctx.point();
+    const auto f = ctx.cotangent("f");
+    const auto g = expr::grad(ctx.potential(x), x);
 
-    program.assign(t, v);                      // E does not depend on t: still cached
-    tasks = program.nbExecutedTasks();
-    program.evaluate(E);
-    EXPECT_EQ(program.nbExecutedTasks(), tasks);
+    expr::Program program(ctx);
+    const expr::Statements statements { expr::assign(f, -g) };
+    EXPECT_EQ(&program.plan(statements), &program.plan(statements));
 
-    program.assign(x, expr::retract(x, v));    // E depends on x: recomputed
-    tasks = program.nbExecutedTasks();
-    EXPECT_NEAR(program.evaluate(E), energyAt(x0[0] + v0[0], x0[1] + v0[1]), 1e-12);
-    EXPECT_GT(program.nbExecutedTasks(), tasks);
+    program.run(statements);
+    const auto allocated = nbVectors();
+    program.run(statements); // e.g. at the next time step
+    EXPECT_EQ(nbVectors(), allocated);
+
+    // the temporaries are shared with the other plans
+    program.run({ expr::assign(f, g) });
+    EXPECT_EQ(nbVectors(), allocated);
 }
 
 TEST_F(ExpressionBasics, ApplyingAnOperatorAgainReusesItsLinearization)
 {
     expr::Context ctx(mappingGraph);
     const auto x = ctx.point();
+    const auto v = ctx.tangent();
     const auto H = expr::grad(expr::grad(ctx.potential(x), x), x);
 
     expr::Program program(ctx);
     program.apply(H, core::vec_id::write_access::dx, core::vec_id::write_access::force);
-    const auto first = program.nbExecutedTasks();
+    const auto first = program.nbComponentCalls();
     program.apply(H, core::vec_id::write_access::dx, core::vec_id::write_access::force);
-    const auto second = program.nbExecutedTasks() - first;
-
+    const auto second = program.nbComponentCalls() - first;
     EXPECT_LT(second, first); // addForce (the linearization) is not called again
+
+    // ... until the point changes
+    program.assign(x, expr::retract(x, v));
+    const auto start = program.nbComponentCalls();
+    program.apply(H, core::vec_id::write_access::dx, core::vec_id::write_access::force);
+    EXPECT_GT(program.nbComponentCalls() - start, second);
+}
+
+TEST_F(ExpressionBasics, ALinearizationCanBeDoneWithOtherStatements)
+{
+    expr::Context ctx(mappingGraph);
+    const auto x = ctx.point();
+    const auto f = ctx.cotangent("f");
+    const auto g = expr::grad(ctx.potential(x), x);
+    const auto H = expr::grad(g, x);
+
+    // the forces are computed for f, and they linearize the components for H at the same time
+    expr::Program program(ctx);
+    program.run({ expr::assign(f, -g), expr::linearize(H) });
+    const auto calls = program.nbComponentCalls();
+    program.linearize(H); // already done
+    EXPECT_EQ(program.nbComponentCalls(), calls);
 }
 
 /*************************************************************************************
@@ -520,34 +579,28 @@ TEST_F(ExpressionBasics, ProjectionRemovesTheFixedDirections)
  * Inspection
  *************************************************************************************/
 
-TEST_F(ExpressionBasics, FourWaysToPrintAnExpression)
+TEST_F(ExpressionBasics, TwoWaysToPrintAnExpression)
 {
     expr::Context ctx(mappingGraph);
     const auto x = ctx.point();
+    const auto f = ctx.cotangent("f");
     const auto g = expr::grad(ctx.potential(x), x);
 
-    // 1. formula: what is computed, for humans
+    // 1. formula: what is computed
     EXPECT_EQ(expr::formula(g, "g"), "g = grad mass(x) + grad psi(x)\n");
 
-    // 2. executionPlan: how it is computed, for humans (each step and its atomic operations).
-    //    Both forces are added directly into the vector of g (fusion), then negated once.
-    EXPECT_EQ(expr::Program::executionPlan(g, "g"),
-        "Execution plan of g\n"
-        "  inputs: x (point)\n"
-        "    1. zero_x = 0\n"
-        "         resetVec(zero_x)\n"
-        "    2. g = grad mass(x) + grad psi(x)\n"
-        "         resetVec(g)\n"
-        "         mass.addForce(f: g, x: x, v: zero_x)   adds the force, i.e. -gradient\n"
-        "         psi.addForce(f: g, x: x, v: zero_x)   adds the force, i.e. -gradient\n"
-        "         vOp(g = -g)\n"
-        "  2 steps, 2 component calls, 2 vectors\n");
-
-    // 3. toString: what is computed, node by node (the IR, for debugging the library)
-    EXPECT_NE(g.toString().find("Gradient[psi]"), std::string::npos);
-
-    // 4. describe: how it is computed, task by task (for debugging the library)
-    EXPECT_NE(expr::Program::describe({g.node()}).find("BaseForceField::addForce"), std::string::npos);
+    // 2. plan: how it is computed, i.e. the operations which are executed. Both forces are
+    //    added directly into f, since f = -g is the sum of the forces.
+    expr::Program program(ctx);
+    EXPECT_EQ(program.plan({ expr::assign(f, -g) }).toString(),
+        "f <- -(grad mass(x) + grad psi(x))\n"
+        "    1. resetVec(zero_x)\n"
+        "    2. resetVec(f)\n"
+        "    3. mass.addForce(f: f, x: x, v: zero_x)\n"
+        "    4. psi.addForce(f: f, x: x, v: zero_x)\n"
+        "  where\n"
+        "    zero_x = 0\n"
+        "  4 instructions, 2 component calls, 1 temporary vector (x: 1)\n");
 }
 
 TEST_F(ExpressionBasics, FormulaOfABackwardEulerStep)

@@ -26,6 +26,8 @@
 #include <sofa/core/behavior/BaseMass.h>
 #include <sofa/core/behavior/BaseMechanicalState.h>
 
+#include <algorithm>
+#include <functional>
 #include <sstream>
 
 namespace sofa::simulation::expression
@@ -52,27 +54,20 @@ std::string FormulaWriter::number(SReal value)
     return oss.str();
 }
 
-FormulaWriter::FormulaWriter(const NodePtr& root, Naming naming, const std::string& rootName,
+FormulaWriter::FormulaWriter(const type::vector<NodePtr>& roots, Naming naming,
                              std::function<bool(const Node*)> inlined)
-    : m_root(root.get()), m_naming(naming), m_inlined(std::move(inlined))
+    : m_naming(naming), m_inlined(std::move(inlined))
 {
-    const auto order = topologicalOrder({root}, naming == Naming::All);
+    const auto order = topologicalOrder(roots, naming == Naming::All);
     for (const Node* n : order)
     {
         if (n->op == Op::Variable) m_used.insert(variableName(*n));
         for (const auto& i : n->inputs) ++m_uses[i.get()];
     }
-    if (!rootName.empty() && m_root->op != Op::Variable)
-    {
-        m_names[m_root] = unique(rootName);
-    }
     for (const Node* n : order)
     {
-        if (n != m_root) nameIfNeeded(*n);
-    }
-    for (const Node* n : order) // definitions in dependency order
-    {
-        if (n != m_root && m_names.contains(n)) m_definitions.push_back(n);
+        const bool isRoot = std::any_of(roots.begin(), roots.end(), [n](const NodePtr& r) { return r.get() == n; });
+        if (!isRoot || naming == Naming::All) nameIfNeeded(*n);
     }
 }
 
@@ -87,16 +82,30 @@ std::string FormulaWriter::definition(const Node& n)
     return expression(n).first;
 }
 
-std::string FormulaWriter::print(const std::string& lhs)
+std::string FormulaWriter::nameOrFormula(const Node& n)
 {
+    if (const auto* name = nameOf(&n)) return *name;
+    if (n.op == Op::Variable) return variableName(n);
+    return definition(n);
+}
+
+std::string FormulaWriter::print(const Node& root, const std::string& lhs, const std::string& equals)
+{
+    // the named nodes used by the root, in dependency order
+    type::vector<const Node*> definitions;
+    for (const Node* n : topologicalOrder({ NodePtr(NodePtr(), &root) }, false))
+    {
+        if (n != &root && nameOf(n)) definitions.push_back(n);
+    }
+
     std::ostringstream oss;
-    oss << lhs << " = " << definition(*m_root) << "\n";
-    if (!m_definitions.empty())
+    oss << lhs << equals << definition(root) << "\n";
+    if (!definitions.empty())
     {
         std::size_t width = 0;
-        for (const Node* n : m_definitions) width = std::max(width, m_names.at(n).size());
+        for (const Node* n : definitions) width = std::max(width, m_names.at(n).size());
         oss << "  where\n";
-        for (const Node* n : m_definitions)
+        for (const Node* n : definitions)
         {
             const auto& name = m_names.at(n);
             oss << "    " << name << std::string(width - name.size(), ' ') << " = " << definition(*n) << "\n";
@@ -115,7 +124,6 @@ std::string FormulaWriter::unique(std::string name)
 void FormulaWriter::nameIfNeeded(const Node& n)
 {
     if (m_inlined && m_inlined(&n)) return;
-
     const auto singleState = [&]() -> std::string
     {
         return n.states.size() == 1 ? n.states.front()->getName() : std::string();
@@ -129,8 +137,8 @@ void FormulaWriter::nameIfNeeded(const Node& n)
 
     switch (n.op)
     {
-        case Op::Variable: case Op::Constant: case Op::PreparePullbackDerivative:
-            return; // variables are printed by their name, the others have no value
+        case Op::Variable: case Op::Constant:
+            return; // printed by their name, or their value
         case Op::Zero:
             if (m_naming == Naming::All) // a vector in the execution
             {
@@ -232,6 +240,8 @@ std::pair<std::string, FormulaWriter::Precedence> FormulaWriter::expression(cons
             return { ref(n.inputs[0], Product) + " (+) " + ref(n.inputs[1], Product), Sum };
         case Op::Project:
             return { "P " + ref(n.inputs[0], Application), Application };
+        case Op::SquaredNorm:
+            return { "|" + ref(n.inputs[0], Sum) + "|^2", Atom };
 
         case Op::Map:
             return { mapping() + "(" + ref(n.inputs[0], Sum) + ")", Atom };
@@ -239,8 +249,6 @@ std::pair<std::string, FormulaWriter::Precedence> FormulaWriter::expression(cons
             return { "J_" + mapping() + "(" + ref(n.inputs[0], Sum) + ") " + ref(n.inputs[1], Application), Application };
         case Op::Pullback:
             return { "J_" + mapping() + "(" + ref(n.inputs[0], Sum) + ")^T " + ref(n.inputs[1], Application), Application };
-        case Op::PreparePullbackDerivative:
-            return { "prepare dJ_" + mapping() + "(" + ref(n.inputs[0], Sum) + ")^T[" + ref(n.inputs[1], Sum) + "]", Atom };
         case Op::PullbackDerivative:
             return { "dJ_" + mapping() + "(" + ref(n.inputs[0], Sum) + ")^T[" + ref(n.inputs[1], Sum) + "] "
                      + ref(n.inputs[2], Application), Application };
@@ -265,19 +273,19 @@ std::pair<std::string, FormulaWriter::Precedence> FormulaWriter::expression(cons
 
 std::string formula(const Scalar& s, const std::string& name)
 {
-    return FormulaWriter(s.node(), FormulaWriter::Naming::Shared).print(name);
+    return FormulaWriter({ s.node() }, FormulaWriter::Naming::Shared).print(*s.node(), name);
 }
 
 std::string formula(const Field& f, const std::string& name)
 {
-    return FormulaWriter(f.node(), FormulaWriter::Naming::Shared).print(name);
+    return FormulaWriter({ f.node() }, FormulaWriter::Naming::Shared).print(*f.node(), name);
 }
 
 std::string formula(const LinOp& op, const std::string& name)
 {
     const std::string lhs = name + "(" + (op.seed() ? FormulaWriter::variableName(*op.seed()) : std::string("t")) + ")";
     if (op.isZero()) return lhs + " = 0\n";
-    return FormulaWriter(op.output(), FormulaWriter::Naming::Shared).print(lhs);
+    return FormulaWriter({ op.output() }, FormulaWriter::Naming::Shared).print(*op.output(), lhs);
 }
 
 }  // namespace sofa::simulation::expression

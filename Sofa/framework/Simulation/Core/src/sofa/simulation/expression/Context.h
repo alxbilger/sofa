@@ -74,6 +74,9 @@ public:
     /// Tangent variable on the root states, owned by the Program.
     Field newTangent(const std::string& name);
 
+    /// Cotangent variable on the root states, owned by the Program.
+    Field newCotangent(const std::string& name);
+
     /// Projection onto the admissible tangents (or cotangents), defined by the projective
     /// constraints of the mapping graph.
     Field project(const Field& f);
@@ -101,6 +104,11 @@ public:
 
     [[nodiscard]] const StateList& rootStates() const { return m_rootStates; }
 
+    /// Does the mapping graph still have the components the expressions were built with? If so,
+    /// the expressions, and the Programs running them, can be kept (e.g. from a time step to
+    /// the next one).
+    [[nodiscard]] bool isUpToDate() const;
+
 private:
     using PerState = std::map<const core::BaseState*, NodePtr>;
 
@@ -114,6 +122,7 @@ private:
     std::shared_ptr<Graph> m_graph;
     StateList m_rootStates;
     std::map<const Node*, Binding> m_bindings;
+    sofa::type::vector<const core::objectmodel::Base*> m_components; ///< of the mapping graph
 };
 
 }  // namespace sofa::simulation::expression

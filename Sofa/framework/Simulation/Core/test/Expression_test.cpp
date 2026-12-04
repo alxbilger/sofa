@@ -183,11 +183,6 @@ TEST_F(ExpressionTest, GradientAndHessianOfComposite)
     const auto g = expr::grad(E, x);       // cotangent: -force
     const auto H = expr::grad(g, x);       // lazy operator: -stiffness
 
-    std::cout << "--- E\n" << E.toString()
-              << "--- g = grad(E, x)\n" << g.toString()
-              << "--- H = grad(g, x)\n" << H.toString()
-              << "--- tasks of H.apply\n" << expr::Program::describe(H);
-
     expr::Program program(ctx);
 
     const SReal expectedE = 0.5 * a * (x0 - p) * (x0 - p) + 0.5 * b * (x0 * x0 - q) * (x0 * x0 - q);
@@ -204,13 +199,12 @@ TEST_F(ExpressionTest, GradientAndHessianOfComposite)
     program.apply(H, core::vec_id::write_access::dx, core::vec_id::write_access::force);
     EXPECT_NEAR(readX(core::vec_id::read_access::force), expectedH, 1e-12);
 
-    // a second application re-executes only the tasks depending on the seed
-    const auto tasksBefore = program.nbExecutedTasks();
+    // a second application reuses the linearization
+    const auto callsBefore = program.nbComponentCalls();
     writeX(core::vec_id::write_access::dx, 2.0);
     program.apply(H, core::vec_id::write_access::dx, core::vec_id::write_access::force);
     EXPECT_NEAR(readX(core::vec_id::read_access::force), 2 * expectedH, 1e-12);
-    std::cout << "tasks for the first evaluations: " << tasksBefore
-              << ", for one more application of H: " << program.nbExecutedTasks() - tasksBefore << "\n";
+    EXPECT_EQ(program.nbComponentCalls() - callsBefore, 5u); // applyJ, addDForce x2, applyJT, applyDJT
 }
 
 TEST_F(ExpressionTest, DerivativeWithRespectToRate)
@@ -273,30 +267,47 @@ TEST_F(ExpressionTest, ThirdOrderHasNoRule)
     EXPECT_THROW(expr::grad(H(t), x), expr::MissingRuleError);
 }
 
-TEST_F(ExpressionTest, ExecutionPlanThroughAMapping)
+TEST_F(ExpressionTest, PlanThroughAMapping)
 {
     expr::Context ctx(mappingGraph);
     const auto x = ctx.point();
+    const auto v = ctx.tangent("v");
+    const auto f = ctx.cotangent("f");
     const auto H = expr::grad(expr::grad(ctx.potential(x), x), x);
-    const auto plan = expr::Program::executionPlan(H, "H");
 
-    const auto contains = [&](const std::string& line) { return plan.find(line) != std::string::npos; };
-    EXPECT_TRUE(contains("  inputs: x (point), dx (tangent, operator input)\n"));
-    EXPECT_TRUE(contains("    1. y = phi(x)\n         phi.apply(out: y, in: x)\n"));
-    EXPECT_TRUE(contains(" *  3. dx_y = J_phi(x) dx   (uses the linearization of step 1)\n"
-                         "         phi.applyJ(out: dx_y, in: dx)\n"));
-    EXPECT_TRUE(contains("psi2.addDForce(df: c1, dx: dx_y, x: y, v: zero_y)   with kFactor = -1, bFactor = 0\n"));
-    EXPECT_TRUE(contains("    6. prepare dJ_phi(x)^T[g_psi2]   (uses the linearization of step 1)\n"
-                         "         phi.updateK(childForce: g_psi2)\n"));
-
-    // the three terms of the sum add their value directly into its vector (fusion)
-    EXPECT_TRUE(contains(" *  9. H(dx) = J_phi(x)^T c1 + dJ_phi(x)^T[g_psi2] dx + hess psi1(x) dx\n"
-                         "         resetVec(H(dx))\n"
-                         "         phi.applyJT(out: H(dx), in: c1)\n"
-                         "         phi.applyDJT(out: H(dx), childForce: g_psi2)   with dx = dx, f = g_psi2, kFactor = 1\n"
-                         "         psi1.addDForce(df: H(dx), dx: dx, x: x, v: zero_x)   with kFactor = -1, bFactor = 0\n"));
-    EXPECT_TRUE(contains("9 steps, 9 component calls, 8 vectors"));
-    std::cout << plan;
+    expr::Program program(ctx);
+    // the three terms of H v add their value directly into f. psi1 is linearized by addForce
+    // (12.) before addDForce (16.), although only the derivative of its gradient is used.
+    EXPECT_EQ(program.plan({ expr::assign(f, H(v)) }).toString(),
+        "f <- J_phi(x)^T hess psi2(y) v_y + dJ_phi(x)^T[grad psi2(y)] v + hess psi1(x) v\n"
+        "  where\n"
+        "    y   = phi(x)\n"
+        "    v_y = J_phi(x) v\n"
+        "    1. phi.apply(out: y, in: x)\n"
+        "    2. resetVec(zero_y)\n"
+        "    3. resetVec(g_psi2)\n"
+        "    4. psi2.addForce(f: g_psi2, x: y, v: zero_y)\n"
+        "    5. vOp(g_psi2 = -g_psi2)\n"
+        "    6. phi.applyJ(out: v_y, in: v)\n"
+        "    7. resetVec(c1)\n"
+        "    8. psi2.addDForce(df: c1, dx: v_y, x: y, v: zero_y, kFactor: -1, bFactor: 0)\n"
+        "    9. phi.updateK(childForce: g_psi2)\n"
+        "   10. resetVec(g_psi1)\n"
+        "   11. resetVec(zero_x)\n"
+        "   12. psi1.addForce(f: g_psi1, x: x, v: zero_x)\n"
+        "   13. resetVec(f)\n"
+        "   14. phi.applyJT(out: f, in: c1)\n"
+        "   15. phi.applyDJT(out: f, childForce: g_psi2, dx: v, kFactor: 1)\n"
+        "   16. psi1.addDForce(df: f, dx: v, x: x, v: zero_x, kFactor: -1, bFactor: 0)\n"
+        "  where\n"
+        "    y      = phi(x)\n"
+        "    zero_y = 0\n"
+        "    g_psi2 = grad psi2(y)\n"
+        "    v_y    = J_phi(x) v\n"
+        "    c1     = hess psi2(y) v_y\n"
+        "    g_psi1 = grad psi1(x)\n"
+        "    zero_x = 0\n"
+        "  16 instructions, 9 component calls, 6 temporary vectors (x: 2, y: 4)\n");
 }
 
 TEST_F(ExpressionTest, VectorsAreAllocatedOnlyOnTheStatesOfTheirValue)
@@ -329,21 +340,20 @@ TEST_F(ExpressionTest, VectorsAreAllocatedOnlyOnTheStatesOfTheirValue)
     EXPECT_EQ(nbVectors(*moY), onY);
 }
 
-TEST_F(ExpressionTest, AGradientAddedIntoASumStillLinearizesItsComponent)
+TEST_F(ExpressionTest, OneRunCallsAddForceOnceForTheValueAndTheLinearization)
 {
     expr::Context ctx(mappingGraph);
     const auto x = ctx.point();
     const auto g = expr::grad(ctx.potential(x), x);
     const auto H = expr::grad(g, x);
+    const auto Hv = H(ctx.tangent("v"));
 
+    // hess psi1(x) needs psi1 linearized at x: the call of addForce computing g does it
     expr::Program program(ctx);
-    program.squaredNorm(g); // grad psi1(x) is added directly into g: it has no vector of its own
-    const int nbAddForce = forceX->nbAddForce;
-
-    // hess psi1(x) needs psi1 linearized at x: the call of addForce for g did it
-    const SReal Hv = std::sqrt(program.squaredNorm(H(ctx.tangent("v"))));
-    EXPECT_EQ(forceX->nbAddForce, nbAddForce);
-    EXPECT_NEAR(Hv, std::abs((a + b * 4 * x0 * x0 + b * (x0 * x0 - q) * 2) * r0), 1e-12);
+    program.run({ expr::evaluate(expr::squaredNorm(g)), expr::evaluate(expr::squaredNorm(Hv)) });
+    EXPECT_EQ(forceX->nbAddForce, 1);
+    EXPECT_NEAR(std::sqrt(program.value(expr::squaredNorm(Hv))),
+                std::abs((a + b * 4 * x0 * x0 + b * (x0 * x0 - q) * 2) * r0), 1e-12);
 }
 
 TEST_F(ExpressionTest, FormulasThroughAMapping)

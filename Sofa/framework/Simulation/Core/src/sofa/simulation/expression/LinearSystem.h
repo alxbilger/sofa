@@ -50,18 +50,19 @@ namespace sofa::simulation::expression
  * a matrix-free operator, applied with Program::apply.)
  *
  * The projective constraints are applied by the linear system itself (an outer Project in A
- * is accepted). The point and rate at which A is linearized must be stored in the scene
- * (Program::assign to bound variables), since the components assemble at their current state.
+ * is accepted). The point and rate at which A is linearized must be variables of the scene,
+ * since the components assemble at their current state.
  */
 class SOFA_SIMULATION_CORE_API LinearSystem
 {
 public:
     LinearSystem(Program& program, LinOp op, core::behavior::LinearSolver* solver);
 
-    /// Linearize the components at the current state and build the system of the solver.
+    /// Builds the system of the solver. The operator is linearized first, unless a run of the
+    /// program already did it (see Program::linearize).
     void assemble();
 
-    /// solution <- A^-1 rhs. @p solution must be a variable of the Context.
+    /// solution <- A^-1 rhs. Both are variables: assign the right-hand side to a variable first.
     void solve(const Field& rhs, const Field& solution);
 
     struct Factors

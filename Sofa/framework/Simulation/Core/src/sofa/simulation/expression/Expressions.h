@@ -23,30 +23,29 @@
 
 /**
  * @file Expressions.h
- * @brief Expression library: lazy expressions over the mapping graph, their derivatives, their
+ * @brief Expression library: expressions over the mapping graph, their derivatives, their
  * evaluation and the solution of linear systems. See README.md in this directory.
  *
- * Four layers:
- * 1. Expression.h, Context.h: build a symbolic expression (DAG) of component calls.
- * 2. Rules.h, Differentiation.h: transform expressions into their derivatives (grad, jvp, vjp).
- * 3. Program.h: lower expressions to component method calls and evaluate them on demand.
- * 4. LinearSystem.h: solve A u = b with any SOFA LinearSolver, A being a lazy operator.
+ * 1. Expression.h, Context.h: build expressions (graphs of component calls). Nothing is computed.
+ * 2. Rules.h, Differentiation.h: derive expressions from expressions (grad, jvp, vjp).
+ * 3. Plan.h, Compiler.h, Program.h: compile statements into a plan of component calls, and run it.
+ * 4. LinearSystem.h: solve A u = b with any SOFA LinearSolver, A being an operator.
  *
  * @code
  * expression::Context ctx(mappingGraph);
- * auto x = ctx.point();                     // bound to vec_id::position
- * auto f = ctx.cotangent("f");              // bound to vec_id::force
- * auto E = ctx.potential(x);                // nothing evaluated
- * auto g = expression::grad(E, x);          // cotangent field (forces are -g)
- * auto H = expression::grad(g, x);          // lazy linear operator (stiffness is -H)
+ * auto x = ctx.point();                       // bound to vec_id::position
+ * auto f = ctx.cotangent("f");                // bound to vec_id::force
+ * auto g = expression::grad(ctx.potential(x), x); // nothing is computed
+ * auto H = expression::grad(g, x);            // an operator (the stiffness is -H)
  *
  * expression::Program program(ctx);
- * program.assign(f, -g);                    // evaluates the maps, the gradients, the pullbacks
+ * program.assign(f, -g);                      // compiled once, then run: maps, gradients, pullbacks
  *
- * auto dx = ctx.newTangent("dx");
+ * auto b = ctx.newCotangent("b"), dx = ctx.newTangent("dx");
+ * program.run({ expression::assign(b, -g), expression::linearize(H) });
  * expression::LinearSystem system(program, H, linearSolver);
- * system.assemble();                        // whatever the solver: assembled or matrix-free
- * system.solve(-g, dx);                     // Newton step
+ * system.assemble();                          // whatever the solver: assembled or matrix-free
+ * system.solve(b, dx);                        // Newton step
  * program.assign(x, expression::retract(x, dx));
  * @endcode
  */
@@ -55,5 +54,7 @@
 #include <sofa/simulation/expression/Rules.h>
 #include <sofa/simulation/expression/Differentiation.h>
 #include <sofa/simulation/expression/Context.h>
+#include <sofa/simulation/expression/Plan.h>
+#include <sofa/simulation/expression/Compiler.h>
 #include <sofa/simulation/expression/Program.h>
 #include <sofa/simulation/expression/LinearSystem.h>

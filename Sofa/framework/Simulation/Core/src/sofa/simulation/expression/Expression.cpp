@@ -28,7 +28,6 @@
 
 #include <algorithm>
 #include <functional>
-#include <sstream>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -48,10 +47,10 @@ const char* toString(Op op)
         case Op::Scale: return "Scale";
         case Op::Retract: return "Retract";
         case Op::Project: return "Project";
+        case Op::SquaredNorm: return "SquaredNorm";
         case Op::Map: return "Map";
         case Op::Pushforward: return "Pushforward";
         case Op::Pullback: return "Pullback";
-        case Op::PreparePullbackDerivative: return "PreparePullbackDerivative";
         case Op::PullbackDerivative: return "PullbackDerivative";
         case Op::Value: return "Value";
         case Op::Gradient: return "Gradient";
@@ -61,17 +60,14 @@ const char* toString(Op op)
     return "?";
 }
 
-const char* toString(Space space)
+std::string Node::label() const
 {
-    switch (space)
-    {
-        case Space::None: return "none";
-        case Space::Scalar: return "scalar";
-        case Space::Point: return "point";
-        case Space::Tangent: return "tangent";
-        case Space::Cotangent: return "cotangent";
-    }
-    return "?";
+    std::string s = toString(op);
+    if (mapping) s += "[" + mapping->getName() + "]";
+    if (scalarFunction) s += "[" + scalarFunction->getName() + "]";
+    if (metric) s += "[" + metric->getName() + "]";
+    if (op == Op::Variable) s += "<" + name + ">";
+    return s;
 }
 
 namespace
@@ -84,34 +80,23 @@ StateList sorted(StateList states)
     return states;
 }
 
+StateList statesOf(core::behavior::StateAccessor* component)
+{
+    StateList states;
+    for (auto* s : component->getMechanicalStates()) states.push_back(s);
+    return sorted(states);
+}
+
 StateList statesOf(const type::vector<core::behavior::BaseMechanicalState*>& states)
 {
     return sorted(states);
 }
 
-StateList statesOf(core::behavior::StateAccessor* component)
+/// u = factor * unscaled
+std::pair<SReal, NodePtr> splitScale(const NodePtr& u)
 {
-    StateList states;
-    for (auto* mstate : component->getMechanicalStates())
-    {
-        states.push_back(mstate);
-    }
-    return sorted(states);
-}
-
-/// Split a node into (factor, unscaled node).
-std::pair<SReal, NodePtr> splitScale(const NodePtr& n)
-{
-    if (n && n->op == Op::Scale)
-    {
-        return {n->factor, n->inputs[0]};
-    }
-    return {1, n};
-}
-
-bool isZero(const NodePtr& n)
-{
-    return n == nullptr || n->isZero() || (n->op == Op::Constant && n->factor == 0);
+    if (u->op == Op::Scale) return { u->factor, u->inputs[0] };
+    return { 1, u };
 }
 
 }  // namespace
@@ -123,102 +108,24 @@ StateList unionOf(const StateList& a, const StateList& b)
     return result;
 }
 
-std::string Node::label() const
-{
-    std::ostringstream oss;
-    oss << expression::toString(op);
-    if (mapping)
-    {
-        oss << "[" << mapping->getName() << "]";
-    }
-    if (scalarFunction)
-    {
-        oss << "[" << scalarFunction->getName() << "]";
-    }
-    if (metric)
-    {
-        oss << "[" << metric->getName() << "]";
-    }
-    if (op == Op::Variable)
-    {
-        oss << "<" << name << ">";
-    }
-    if (op == Op::Constant || op == Op::Scale)
-    {
-        oss << "<" << factor << ">";
-    }
-    if (op == Op::GradientDerivative)
-    {
-        oss << "<a=" << factor << ",b=" << factor2 << ">";
-    }
-    return oss.str();
-}
-
 /*****************************************************************************************
  * Graph
  *****************************************************************************************/
 
-NodePtr Graph::make(Node&& proto)
+NodePtr Graph::make(Node&& node)
 {
-    std::vector<const Node*> inputs;
-    inputs.reserve(proto.inputs.size());
-    for (const auto& in : proto.inputs)
-    {
-        inputs.push_back(in.get());
-    }
-    std::vector<const void*> states(proto.states.begin(), proto.states.end());
+    Key key { node.op, node.space, nullptr, {}, node.states, node.factor, node.factor2, node.name };
+    key.component = node.mapping ? static_cast<const void*>(node.mapping)
+                  : node.scalarFunction ? static_cast<const void*>(node.scalarFunction)
+                                        : static_cast<const void*>(node.metric);
+    for (const auto& in : node.inputs) key.inputs.push_back(in.get());
 
-    Key key { proto.op, proto.space, proto.mapping, proto.scalarFunction, proto.metric,
-              std::move(inputs), std::move(states), proto.factor, proto.factor2, proto.name };
+    if (const auto it = m_nodes.find(key); it != m_nodes.end()) return it->second;
 
-    if (const auto it = m_nodes.find(key); it != m_nodes.end())
-    {
-        return it->second;
-    }
-    proto.id = m_nodes.size();
-    auto node = std::make_shared<const Node>(std::move(proto));
-    m_nodes.emplace(std::move(key), node);
-    return node;
-}
-
-std::unordered_map<const Node*, Graph::Usage> Graph::usage() const
-{
-    // references held by the nodes of the graph
-    std::unordered_map<const Node*, long> internalReferences;
-    for (const auto& [key, node] : m_nodes)
-    {
-        for (const auto& input : node->inputs) ++internalReferences[input.get()];
-        if (node->linearization) ++internalReferences[node->linearization.get()];
-    }
-
-    // nodes in use: referred to from outside the graph (the table holds one reference), and
-    // everything they refer to
-    std::unordered_set<const Node*> inUse;
-    std::vector<const Node*> stack;
-    for (const auto& [key, node] : m_nodes)
-    {
-        if (node.use_count() - 1 > internalReferences[node.get()]) stack.push_back(node.get());
-    }
-    while (!stack.empty())
-    {
-        const Node* n = stack.back();
-        stack.pop_back();
-        if (!inUse.insert(n).second) continue;
-        for (const auto& input : n->inputs) stack.push_back(input.get());
-        if (n->linearization) stack.push_back(n->linearization.get());
-    }
-
-    std::unordered_map<const Node*, Usage> usage;
-    for (const Node* n : inUse)
-    {
-        for (const auto& input : n->inputs)
-        {
-            auto& u = usage[input.get()];
-            ++u.nbConsumers;
-            u.consumer = n;
-        }
-    }
-    return usage;
+    node.id = m_nodes.size();
+    auto result = std::make_shared<const Node>(std::move(node));
+    m_nodes.emplace(std::move(key), result);
+    return result;
 }
 
 NodePtr Graph::variable(Space space, const StateList& states, const std::string& name)
@@ -233,15 +140,12 @@ NodePtr Graph::variable(Space space, const StateList& states, const std::string&
 
 NodePtr Graph::freshVariable(Space space, const StateList& states, const std::string& prefix)
 {
-    return variable(space, states, prefix + "#" + std::to_string(m_variableCounter++));
+    return variable(space, states, prefix + "#" + std::to_string(m_nbFreshVariables++));
 }
 
 NodePtr Graph::zero(Space space, const StateList& states)
 {
-    if (space == Space::Scalar)
-    {
-        return constant(0);
-    }
+    if (space == Space::Scalar) return constant(0);
     Node n;
     n.op = Op::Zero;
     n.space = space;
@@ -253,265 +157,196 @@ NodePtr Graph::constant(SReal value)
 {
     Node n;
     n.op = Op::Constant;
-    n.space = Space::Scalar;
     n.factor = value;
     return make(std::move(n));
 }
 
 NodePtr Graph::join(const type::vector<NodePtr>& pieces)
 {
-    if (pieces.empty())
-    {
-        throw std::invalid_argument("expression: join of no piece");
-    }
-    if (pieces.size() == 1)
-    {
-        return pieces.front();
-    }
+    if (pieces.size() == 1) return pieces.front();
 
     Node n;
     n.op = Op::Join;
-    n.space = pieces.front()->space;
+    n.space = pieces.at(0)->space;
     for (const auto& p : pieces)
     {
-        if (p->space != n.space)
+        const auto states = unionOf(n.states, p->states);
+        if (p->space != n.space || states.size() != n.states.size() + p->states.size())
         {
-            throw std::invalid_argument("expression: join of fields of different spaces");
+            throw std::invalid_argument("expression: join of fields of different spaces, or on the same states");
         }
-        const auto merged = unionOf(n.states, p->states);
-        if (merged.size() != n.states.size() + p->states.size())
-        {
-            throw std::invalid_argument("expression: join of overlapping fields (use sum instead)");
-        }
-        n.states = merged;
+        n.states = states;
     }
     n.inputs = pieces;
-    std::sort(n.inputs.begin(), n.inputs.end(), [](const NodePtr& a, const NodePtr& b){ return a->id < b->id; });
+    std::sort(n.inputs.begin(), n.inputs.end(), [](const NodePtr& a, const NodePtr& b) { return a->id < b->id; });
     return make(std::move(n));
 }
 
 NodePtr Graph::sum(const type::vector<NodePtr>& terms)
 {
-    // 1. flatten nested sums, compute the domain
-    type::vector<NodePtr> flat;
-    Space space = Space::None;
+    // 1. the sum lives on the union of the states of its terms
+    const Space space = terms.at(0)->space;
     StateList domain;
-    std::function<void(const NodePtr&)> flatten = [&](const NodePtr& t)
+    for (const auto& t : terms)
     {
-        if (!t) return;
-        if (space == Space::None) space = t->space;
-        else if (space != t->space)
-            throw std::invalid_argument("expression: sum of expressions of different spaces");
-
+        if (t->space != space) throw std::invalid_argument("expression: sum of expressions of different spaces");
         domain = unionOf(domain, t->states);
-        if (t->op == Op::Sum)
-        {
-            for (const auto& in : t->inputs) flatten(in);
-        }
-        else
-        {
-            flat.push_back(t);
-        }
-    };
-    for (const auto& t : terms) flatten(t);
-
-    if (space == Space::None)
-    {
-        throw std::invalid_argument("expression: sum of no term");
     }
 
-    // 2. drop zeros, fold scalar constants
-    type::vector<NodePtr> nonZero;
-    SReal constantSum = 0;
-    for (const auto& t : flat)
+    // 2. drop the zeros, add the constants
+    type::vector<NodePtr> kept;
+    SReal constant = 0;
+    for (const auto& t : terms)
     {
-        if (isZero(t)) continue;
-        if (t->op == Op::Constant) { constantSum += t->factor; continue; }
-        nonZero.push_back(t);
+        if (t->op == Op::Constant) constant += t->factor;
+        else if (!t->isZero()) kept.push_back(t);
     }
-    if (space == Space::Scalar && constantSum != 0)
+    if (constant != 0) kept.push_back(this->constant(constant));
+    if (kept.empty()) return zero(space, domain);
+
+    // 3. a common factor goes out: a u + a v = a (u + v)
+    const SReal common = splitScale(kept.front()).first;
+    if (kept.size() > 1 && common != 1
+        && std::all_of(kept.begin(), kept.end(), [&](const NodePtr& t) { return splitScale(t).first == common; }))
     {
-        nonZero.push_back(constant(constantSum));
-    }
-    if (nonZero.empty())
-    {
-        return zero(space, domain);
+        type::vector<NodePtr> unscaled { zero(space, domain) }; // keeps the domain
+        for (const auto& t : kept) unscaled.push_back(t->inputs[0]);
+        return scale(common, sum(unscaled));
     }
 
-    // 3. factor out a common scale: a*u + a*v = a*(u + v)
-    if (nonZero.size() > 1)
-    {
-        const SReal common = splitScale(nonZero.front()).first;
-        const bool allSame = common != 1 && std::all_of(nonZero.begin(), nonZero.end(),
-            [common](const NodePtr& t){ return t->op == Op::Scale && t->factor == common; });
-        if (allSame)
-        {
-            type::vector<NodePtr> inner;
-            for (const auto& t : nonZero) inner.push_back(t->inputs[0]);
-            // pad the domain so that the inner sum covers the same states
-            inner.push_back(zero(space, domain));
-            return scale(common, sum(inner));
-        }
-    }
-
-    // 4. keep the domain: states not covered by any nonzero term are explicitly zero
+    // 4. keep the domain: zero on the states no term covers
     StateList covered;
-    for (const auto& t : nonZero) covered = unionOf(covered, t->states);
-    if (covered.size() != domain.size())
+    for (const auto& t : kept) covered = unionOf(covered, t->states);
+    if (covered != domain)
     {
         StateList missing;
         std::set_difference(domain.begin(), domain.end(), covered.begin(), covered.end(), std::back_inserter(missing));
-        nonZero.push_back(zero(space, missing));
+        kept.push_back(zero(space, missing));
     }
-
-    if (nonZero.size() == 1)
-    {
-        return nonZero.front();
-    }
+    if (kept.size() == 1) return kept.front();
 
     Node n;
     n.op = Op::Sum;
     n.space = space;
     n.states = domain;
-    n.inputs = nonZero;
-    std::sort(n.inputs.begin(), n.inputs.end(), [](const NodePtr& a, const NodePtr& b){ return a->id < b->id; });
+    n.inputs = kept;
+    std::sort(n.inputs.begin(), n.inputs.end(), [](const NodePtr& a, const NodePtr& b) { return a->id < b->id; });
     return make(std::move(n));
 }
 
-NodePtr Graph::scale(SReal factor, const NodePtr& input)
+NodePtr Graph::scale(SReal factor, const NodePtr& u)
 {
-    if (factor == 1 || isZero(input))
-    {
-        return input;
-    }
-    if (factor == 0)
-    {
-        return zero(input->space, input->states);
-    }
-    if (input->op == Op::Constant)
-    {
-        return constant(factor * input->factor);
-    }
-    if (input->op == Op::Scale)
-    {
-        return scale(factor * input->factor, input->inputs[0]);
-    }
+    if (factor == 1 || u->isZero()) return u;
+    if (factor == 0) return zero(u->space, u->states);
+    if (u->op == Op::Constant) return constant(factor * u->factor);
+    if (u->op == Op::Scale) return scale(factor * u->factor, u->inputs[0]);
+
     Node n;
     n.op = Op::Scale;
-    n.space = input->space;
-    n.states = input->states;
-    n.inputs = decltype(n.inputs){ input };
+    n.space = u->space;
+    n.states = u->states;
+    n.inputs.assign({ u });
     n.factor = factor;
     return make(std::move(n));
 }
 
 NodePtr Graph::retract(const NodePtr& x, const NodePtr& t)
 {
-    if (isZero(t))
-    {
-        return x;
-    }
     if (x->space != Space::Point || t->space != Space::Tangent)
     {
         throw std::invalid_argument("expression: retract expects a point and a tangent");
     }
+    if (t->isZero()) return x;
+
     Node n;
     n.op = Op::Retract;
     n.space = Space::Point;
-    n.inputs = decltype(n.inputs){ x, t };
     n.states = x->states;
+    n.inputs.assign({ x, t });
     return make(std::move(n));
 }
 
-NodePtr Graph::project(const NodePtr& input)
+NodePtr Graph::project(const NodePtr& u)
 {
-    if (isZero(input) || input->op == Op::Project)
-    {
-        return input; // P 0 = 0, P P = P
-    }
-    const auto [a, u] = splitScale(input);
+    if (u->isZero() || u->op == Op::Project) return u; // P 0 = 0, P P = P
+    const auto [a, unscaled] = splitScale(u);
+
     Node n;
     n.op = Op::Project;
     n.space = u->space;
-    n.inputs = decltype(n.inputs){ u };
     n.states = u->states;
+    n.inputs.assign({ unscaled });
     return scale(a, make(std::move(n)));
 }
 
-NodePtr Graph::map(core::BaseMapping* mapping, const NodePtr& x)
+NodePtr Graph::squaredNorm(const NodePtr& u)
+{
+    if (u->space == Space::Point || u->space == Space::Scalar)
+    {
+        throw std::invalid_argument("expression: squared norm of a point or a scalar");
+    }
+    if (u->isZero()) return constant(0);
+
+    Node n;
+    n.op = Op::SquaredNorm;
+    n.inputs.assign({ u });
+    return make(std::move(n));
+}
+
+NodePtr Graph::map(core::BaseMapping* phi, const NodePtr& x)
 {
     Node n;
     n.op = Op::Map;
     n.space = Space::Point;
-    n.mapping = mapping;
-    n.inputs = decltype(n.inputs){ x };
-    n.states = statesOf(mapping->getMechTo());
+    n.mapping = phi;
+    n.inputs.assign({ x });
+    n.states = statesOf(phi->getMechTo());
     return make(std::move(n));
 }
 
-NodePtr Graph::pushforward(core::BaseMapping* mapping, const NodePtr& x, const NodePtr& t)
+NodePtr Graph::pushforward(core::BaseMapping* phi, const NodePtr& x, const NodePtr& t)
 {
-    const auto to = statesOf(mapping->getMechTo());
-    if (isZero(t))
-    {
-        return zero(Space::Tangent, to);
-    }
-    const auto [a, tu] = splitScale(t);
+    if (t->isZero()) return zero(Space::Tangent, statesOf(phi->getMechTo()));
+    const auto [a, unscaled] = splitScale(t);
+
     Node n;
     n.op = Op::Pushforward;
     n.space = Space::Tangent;
-    n.mapping = mapping;
-    n.inputs = decltype(n.inputs){ x, tu };
-    n.states = to;
-    n.linearization = map(mapping, x);
+    n.mapping = phi;
+    n.inputs.assign({ x, unscaled });
+    n.states = statesOf(phi->getMechTo());
+    n.linearization = map(phi, x);
     return scale(a, make(std::move(n)));
 }
 
-NodePtr Graph::pullback(core::BaseMapping* mapping, const NodePtr& x, const NodePtr& c)
+NodePtr Graph::pullback(core::BaseMapping* phi, const NodePtr& x, const NodePtr& c)
 {
-    const auto from = statesOf(mapping->getMechFrom());
-    if (isZero(c))
-    {
-        return zero(Space::Cotangent, from);
-    }
-    const auto [a, cu] = splitScale(c);
+    if (c->isZero()) return zero(Space::Cotangent, statesOf(phi->getMechFrom()));
+    const auto [a, unscaled] = splitScale(c);
+
     Node n;
     n.op = Op::Pullback;
     n.space = Space::Cotangent;
-    n.mapping = mapping;
-    n.inputs = decltype(n.inputs){ x, cu };
-    n.states = from;
-    n.linearization = map(mapping, x);
+    n.mapping = phi;
+    n.inputs.assign({ x, unscaled });
+    n.states = statesOf(phi->getMechFrom());
+    n.linearization = map(phi, x);
     return scale(a, make(std::move(n)));
 }
 
-NodePtr Graph::preparePullbackDerivative(core::BaseMapping* mapping, const NodePtr& x, const NodePtr& c)
+NodePtr Graph::pullbackDerivative(core::BaseMapping* phi, const NodePtr& x, const NodePtr& c, const NodePtr& t)
 {
-    Node n;
-    n.op = Op::PreparePullbackDerivative;
-    n.space = Space::None;
-    n.mapping = mapping;
-    n.inputs = decltype(n.inputs){ x, c };
-    n.linearization = map(mapping, x);
-    return make(std::move(n));
-}
-
-NodePtr Graph::pullbackDerivative(core::BaseMapping* mapping, const NodePtr& x, const NodePtr& c, const NodePtr& t)
-{
-    const auto from = statesOf(mapping->getMechFrom());
-    if (isZero(c) || isZero(t))
-    {
-        return zero(Space::Cotangent, from);
-    }
+    if (c->isZero() || t->isZero()) return zero(Space::Cotangent, statesOf(phi->getMechFrom()));
     const auto [a, cu] = splitScale(c);
     const auto [b, tu] = splitScale(t);
+
     Node n;
     n.op = Op::PullbackDerivative;
     n.space = Space::Cotangent;
-    n.mapping = mapping;
-    n.inputs = decltype(n.inputs){ x, cu, tu };
-    n.states = from;
-    n.linearization = preparePullbackDerivative(mapping, x, cu);
+    n.mapping = phi;
+    n.inputs.assign({ x, cu, tu });
+    n.states = statesOf(phi->getMechFrom());
+    n.linearization = map(phi, x);
     return scale(a * b, make(std::move(n)));
 }
 
@@ -519,9 +354,8 @@ NodePtr Graph::value(core::behavior::BaseForceField* psi, const NodePtr& y, cons
 {
     Node n;
     n.op = Op::Value;
-    n.space = Space::Scalar;
     n.scalarFunction = psi;
-    n.inputs = decltype(n.inputs){ y, r };
+    n.inputs.assign({ y, r });
     return make(std::move(n));
 }
 
@@ -531,7 +365,7 @@ NodePtr Graph::gradient(core::behavior::BaseForceField* psi, const NodePtr& y, c
     n.op = Op::Gradient;
     n.space = Space::Cotangent;
     n.scalarFunction = psi;
-    n.inputs = decltype(n.inputs){ y, r };
+    n.inputs.assign({ y, r });
     n.states = statesOf(psi);
     return make(std::move(n));
 }
@@ -539,18 +373,15 @@ NodePtr Graph::gradient(core::behavior::BaseForceField* psi, const NodePtr& y, c
 NodePtr Graph::gradientDerivative(core::behavior::BaseForceField* psi, const NodePtr& y, const NodePtr& r,
                                   const NodePtr& t, SReal a, SReal b)
 {
-    const auto states = statesOf(psi);
-    if (isZero(t) || (a == 0 && b == 0))
-    {
-        return zero(Space::Cotangent, states);
-    }
-    const auto [s, tu] = splitScale(t);
+    if (t->isZero() || (a == 0 && b == 0)) return zero(Space::Cotangent, statesOf(psi));
+    const auto [s, unscaled] = splitScale(t);
+
     Node n;
     n.op = Op::GradientDerivative;
     n.space = Space::Cotangent;
     n.scalarFunction = psi;
-    n.inputs = decltype(n.inputs){ y, r, tu };
-    n.states = states;
+    n.inputs.assign({ y, r, unscaled });
+    n.states = statesOf(psi);
     n.factor = a;
     n.factor2 = b;
     n.linearization = gradient(psi, y, r);
@@ -559,40 +390,31 @@ NodePtr Graph::gradientDerivative(core::behavior::BaseForceField* psi, const Nod
 
 NodePtr Graph::metricProduct(core::behavior::BaseMass* mu, const NodePtr& y, const NodePtr& t)
 {
-    const auto states = statesOf(mu);
-    if (isZero(t))
-    {
-        return zero(Space::Cotangent, states);
-    }
-    const auto [s, tu] = splitScale(t);
+    if (t->isZero()) return zero(Space::Cotangent, statesOf(mu));
+    const auto [s, unscaled] = splitScale(t);
+
     Node n;
     n.op = Op::MetricProduct;
     n.space = Space::Cotangent;
     n.metric = mu;
-    n.inputs = decltype(n.inputs){ y, tu };
-    n.states = states;
+    n.inputs.assign({ y, unscaled });
+    n.states = statesOf(mu);
     return scale(s, make(std::move(n)));
 }
 
 NodePtr Graph::substitute(const NodePtr& root, const std::map<const Node*, NodePtr>& substitutions)
 {
-    std::unordered_map<const Node*, NodePtr> memo;
-    std::function<NodePtr(const NodePtr&)> rec = [&](const NodePtr& n) -> NodePtr
+    std::unordered_map<const Node*, NodePtr> done;
+    std::function<NodePtr(const NodePtr&)> rebuild = [&](const NodePtr& n) -> NodePtr
     {
-        if (!n) return n;
         if (const auto it = substitutions.find(n.get()); it != substitutions.end()) return it->second;
-        if (const auto it = memo.find(n.get()); it != memo.end()) return it->second;
+        if (const auto it = done.find(n.get()); it != done.end()) return it->second;
 
         type::vector<NodePtr> in;
-        bool changed = false;
-        for (const auto& i : n->inputs)
-        {
-            in.push_back(rec(i));
-            changed |= in.back() != i;
-        }
+        for (const auto& i : n->inputs) in.push_back(rebuild(i));
 
         NodePtr result = n;
-        if (changed)
+        if (in != n->inputs)
         {
             switch (n->op)
             {
@@ -602,28 +424,25 @@ NodePtr Graph::substitute(const NodePtr& root, const std::map<const Node*, NodeP
                 case Op::Scale: result = scale(n->factor, in[0]); break;
                 case Op::Retract: result = retract(in[0], in[1]); break;
                 case Op::Project: result = project(in[0]); break;
+                case Op::SquaredNorm: result = squaredNorm(in[0]); break;
                 case Op::Map: result = map(n->mapping, in[0]); break;
                 case Op::Pushforward: result = pushforward(n->mapping, in[0], in[1]); break;
                 case Op::Pullback: result = pullback(n->mapping, in[0], in[1]); break;
-                case Op::PreparePullbackDerivative: result = preparePullbackDerivative(n->mapping, in[0], in[1]); break;
                 case Op::PullbackDerivative: result = pullbackDerivative(n->mapping, in[0], in[1], in[2]); break;
                 case Op::Value: result = value(n->scalarFunction, in[0], in[1]); break;
                 case Op::Gradient: result = gradient(n->scalarFunction, in[0], in[1]); break;
-                case Op::GradientDerivative: result = gradientDerivative(n->scalarFunction, in[0], in[1], in[2], n->factor, n->factor2); break;
+                case Op::GradientDerivative:
+                    result = gradientDerivative(n->scalarFunction, in[0], in[1], in[2], n->factor, n->factor2);
+                    break;
                 case Op::MetricProduct: result = metricProduct(n->metric, in[0], in[1]); break;
             }
         }
-        memo[n.get()] = result;
-        return result;
+        return done[n.get()] = result;
     };
-    return rec(root);
+    return rebuild(root);
 }
 
-/*****************************************************************************************
- * Traversal and printing
- *****************************************************************************************/
-
-type::vector<const Node*> topologicalOrder(const type::vector<NodePtr>& roots, bool followLinearizations)
+type::vector<const Node*> topologicalOrder(const type::vector<NodePtr>& roots, bool withLinearizations)
 {
     type::vector<const Node*> order;
     std::unordered_set<const Node*> visited;
@@ -631,44 +450,11 @@ type::vector<const Node*> topologicalOrder(const type::vector<NodePtr>& roots, b
     {
         if (!n || !visited.insert(n).second) return;
         for (const auto& in : n->inputs) visit(in.get());
-        if (followLinearizations) visit(n->linearization.get());
+        if (withLinearizations) visit(n->linearization.get());
         order.push_back(n);
     };
     for (const auto& r : roots) visit(r.get());
     return order;
-}
-
-std::string toString(const type::vector<NodePtr>& roots)
-{
-    const auto order = topologicalOrder(roots, true);
-    std::unordered_map<const Node*, std::size_t> index;
-    std::ostringstream oss;
-    for (const Node* n : order)
-    {
-        const auto i = index.size();
-        index[n] = i;
-        oss << "%" << i << " = " << n->label() << "(";
-        for (std::size_t k = 0; k < n->inputs.size(); ++k)
-        {
-            oss << (k ? ", " : "") << "%" << index.at(n->inputs[k].get());
-        }
-        oss << ") : " << toString(n->space);
-        if (!n->states.empty())
-        {
-            oss << " on {";
-            for (std::size_t k = 0; k < n->states.size(); ++k)
-            {
-                oss << (k ? ", " : "") << n->states[k]->getName();
-            }
-            oss << "}";
-        }
-        if (n->linearization)
-        {
-            oss << "  after %" << index.at(n->linearization.get());
-        }
-        oss << "\n";
-    }
-    return oss.str();
 }
 
 /*****************************************************************************************
@@ -677,20 +463,17 @@ std::string toString(const type::vector<NodePtr>& roots)
 
 namespace
 {
-const std::shared_ptr<Graph>& sameGraph(const std::shared_ptr<Graph>& a, const std::shared_ptr<Graph>& b)
+const std::shared_ptr<Graph>& graphOf(const Expr& a, const Expr& b)
 {
-    if (a != b && a && b)
-    {
-        throw std::invalid_argument("expression: expressions from different graphs");
-    }
-    return a ? a : b;
+    if (a.graph() != b.graph()) throw std::invalid_argument("expression: expressions from different graphs");
+    return a.graph();
 }
-}
+}  // namespace
 
 Scalar operator+(const Scalar& a, const Scalar& b)
 {
-    const auto& g = sameGraph(a.graph(), b.graph());
-    return { g, g->sum(a.node(), b.node()) };
+    const auto& g = graphOf(a, b);
+    return { g, g->sum({ a.node(), b.node() }) };
 }
 
 Scalar operator*(SReal a, const Scalar& s)
@@ -700,19 +483,12 @@ Scalar operator*(SReal a, const Scalar& s)
 
 Field operator+(const Field& a, const Field& b)
 {
-    const auto& g = sameGraph(a.graph(), b.graph());
-    return { g, g->sum(a.node(), b.node()) };
+    const auto& g = graphOf(a, b);
+    return { g, g->sum({ a.node(), b.node() }) };
 }
 
-Field operator-(const Field& a, const Field& b)
-{
-    return a + (-1 * b);
-}
-
-Field operator-(const Field& a)
-{
-    return -1 * a;
-}
+Field operator-(const Field& a, const Field& b) { return a + (-1 * b); }
+Field operator-(const Field& a) { return -1 * a; }
 
 Field operator*(SReal a, const Field& f)
 {
@@ -721,73 +497,53 @@ Field operator*(SReal a, const Field& f)
 
 Field retract(const Field& x, const Field& t)
 {
-    const auto& g = sameGraph(x.graph(), t.graph());
+    const auto& g = graphOf(x, t);
     return { g, g->retract(x.node(), t.node()) };
 }
 
-Field substitute(const Field& expr, const Field& variable, const Field& value)
+Scalar squaredNorm(const Field& u)
 {
-    const auto& g = sameGraph(expr.graph(), value.graph());
-    return { g, g->substitute(expr.node(), {{variable.node().get(), value.node()}}) };
+    return { u.graph(), u.graph()->squaredNorm(u.node()) };
 }
 
-Scalar substitute(const Scalar& expr, const Field& variable, const Field& value)
+Field substitute(const Field& e, const Field& what, const Field& by)
 {
-    const auto& g = sameGraph(expr.graph(), value.graph());
-    return { g, g->substitute(expr.node(), {{variable.node().get(), value.node()}}) };
+    const auto& g = graphOf(e, by);
+    return { g, g->substitute(e.node(), { { what.node().get(), by.node() } }) };
 }
 
-LinOp substitute(const LinOp& op, const Field& variable, const Field& value)
+Scalar substitute(const Scalar& e, const Field& what, const Field& by)
+{
+    const auto& g = graphOf(e, by);
+    return { g, g->substitute(e.node(), { { what.node().get(), by.node() } }) };
+}
+
+LinOp substitute(const LinOp& op, const Field& what, const Field& by)
 {
     if (op.isZero()) return op;
-    const auto& g = sameGraph(op.graph(), value.graph());
-    return { g, op.seed(), g->substitute(op.output(), {{variable.node().get(), value.node()}}) };
+    return { op.graph(), op.seed(), op.graph()->substitute(op.output(), { { what.node().get(), by.node() } }) };
 }
 
 Field LinOp::operator()(const Field& t) const
 {
-    if (isZero())
-    {
-        return { m_graph, m_graph->zero(Space::Cotangent, m_output ? m_output->states : StateList{}) };
-    }
-    return { m_graph, m_graph->substitute(m_output, {{m_seed.get(), t.node()}}) };
-}
-
-std::string LinOp::toString() const
-{
-    std::ostringstream oss;
-    oss << "LinOp: " << (m_seed ? m_seed->name : "?") << " -> output (last line)\n";
-    if (m_output)
-    {
-        oss << expression::toString({m_output});
-    }
-    else
-    {
-        oss << "  zero\n";
-    }
-    return oss.str();
+    if (isZero()) return { t.graph(), t.graph()->zero(Space::Cotangent, m_output ? m_output->states : t.node()->states) };
+    return { m_graph, m_graph->substitute(m_output, { { m_seed.get(), t.node() } }) };
 }
 
 LinOp operator+(const LinOp& a, const LinOp& b)
 {
     if (a.isZero()) return b;
     if (b.isZero()) return a;
-    const auto& g = sameGraph(a.graph(), b.graph());
-    const auto seed = g->freshVariable(Space::Tangent, unionOf(a.seed()->states, b.seed()->states), "seed");
-    const auto oa = g->substitute(a.output(), {{a.seed().get(), seed}});
-    const auto ob = g->substitute(b.output(), {{b.seed().get(), seed}});
-    return { g, seed, g->sum(oa, ob) };
+    auto& g = *a.graph();
+    // both operators are rewritten with a common seed
+    const auto seed = g.freshVariable(Space::Tangent, unionOf(a.seed()->states, b.seed()->states), "seed");
+    const auto oa = g.substitute(a.output(), { { a.seed().get(), seed } });
+    const auto ob = g.substitute(b.output(), { { b.seed().get(), seed } });
+    return { a.graph(), seed, g.sum({ oa, ob }) };
 }
 
-LinOp operator-(const LinOp& a, const LinOp& b)
-{
-    return a + (-1 * b);
-}
-
-LinOp operator-(const LinOp& a)
-{
-    return -1 * a;
-}
+LinOp operator-(const LinOp& a, const LinOp& b) { return a + (-1 * b); }
+LinOp operator-(const LinOp& a) { return -1 * a; }
 
 LinOp operator*(SReal a, const LinOp& op)
 {

@@ -22,9 +22,12 @@
 #pragma once
 
 #include <sofa/simulation/expression/Context.h>
+#include <sofa/simulation/expression/Plan.h>
 #include <sofa/core/MechanicalParams.h>
-#include <sofa/simulation/VectorOperations.h>
 
+#include <map>
+#include <memory>
+#include <optional>
 #include <unordered_map>
 
 namespace sofa::simulation::expression
@@ -33,153 +36,135 @@ namespace sofa::simulation::expression
 class LinearSystem;
 
 /**
- * @brief Lowers expressions to calls of component methods, and evaluates them on demand.
+ * @brief Runs statements on the vectors of the scene.
  *
- * It is the facade between the expressions and the vectors of the scene: a user of the library
- * only manipulates expressions and variables, never vector identifiers.
+ * Statements are compiled into a Plan the first time they are run (see Compiler.h). The plan
+ * and its vectors are kept: running the same statements again, e.g. at the next time step,
+ * compiles and allocates nothing. Within one run, each value is computed once; between runs,
+ * nothing is cached, except the linearization of operators (see linearize()).
  *
- * Storage:
- * - a variable bound to a vector of the scene (Context::point, tangent, cotangent) reads and
- *   writes that vector;
- * - a variable created with Context::newPoint / newTangent owns a vector, allocated (to zero)
- *   on first use and kept until the Program is destroyed;
- * - every other node owns a temporary vector, allocated only on the states it lives on.
- *
- * Fusion: the component methods (addForce, addDForce, applyJT, applyDJT, addMDx) add to their
- * output. A term used only by a Sum is not computed in its own vector: its component call adds
- * directly into the vector of the sum. Only the terms used by no other node in use (see
- * Graph::usage) are fused, so that fusion never calls a component more often.
- *
- * assign(variable, value) is the only way to change the state of the computation. When the
- * variable is bound to the scene, the value is also pushed forward to the mapped states, so that
- * components reading the scene (collision, visual, assembly) see consistent values. After the
- * assignment, @p value is known to be stored in @p variable: its later evaluations read the
- * variable instead of recomputing it, until a variable it depends on is assigned. This is how a
- * point written as a function of an unknown (x = x0 (+) h v) is evaluated in the scene.
- *
- * Caching: a node is evaluated at most once between two assignments. Applying a LinOp
- * re-evaluates only the nodes depending on its seed: the linearization tasks (Map, Gradient,
- * PreparePullbackDerivative) are reused across applications.
- *
- * Hidden component state: a component caches data during its linearization call (Map,
- * Gradient, PreparePullbackDerivative). The Program tracks, for each component, which
- * linearization node it currently holds, and re-executes the right one before a dependent
- * derivative call if another one ran in between.
- *
- * The lowering is the only place aware of the sign conventions of SOFA: BaseForceField computes
- * the opposite of the generalized gradient (addForce: -g) and of its derivative (addDForce).
- *
- * Not in this sketch (hooks are marked TODO in the implementation):
- * - parallel execution of independent tasks with a TaskScheduler
- * - other fusions (absorb Scale(-1) into addForce, Scale into the factors of the calls)
- * - reuse of the vectors of dead nodes
+ * Vectors:
+ * - a variable of the scene (Context::point, tangent, cotangent) is a vector of the scene;
+ * - a variable owned by the program (Context::newPoint...) gets its own vector, zero at first;
+ * - the temporary vectors are shared by all the plans of the program: on each state, a plan
+ *   uses the first ones, and only during the life of each value.
  */
 class SOFA_SIMULATION_CORE_API Program
 {
 public:
     explicit Program(const Context& context);
-    ~Program();
+    ~Program(); ///< frees the vectors
 
     Program(const Program&) = delete;
     Program& operator=(const Program&) = delete;
 
-    /// Parameters passed to the components (e.g. dt, implicit flag). Factors are set per task.
+    /// Parameters passed to the components (e.g. dt). The factors are set per call.
     core::MechanicalParams& mechanicalParams() { return m_mparams; }
 
-    /// variable <- value. The variable must have been created by the Context.
-    void assign(const Field& variable, const Field& value);
+    /// Runs the statements, in order.
+    void run(const Statements& statements);
 
-    SReal evaluate(const Scalar& s);
+    void assign(const Field& variable, const Field& value); ///< run({assign(variable, value)})
+    SReal evaluate(const Scalar& s);                         ///< run({evaluate(s)}), and its value
+    SReal squaredNorm(const Field& u);                       ///< evaluate(squaredNorm(u))
 
-    /// Squared norm of a tangent or cotangent field, in the coordinates of the states.
-    SReal squaredNorm(const Field& f);
+    /// Value of @p s computed by the last run evaluating it.
+    [[nodiscard]] SReal value(const Scalar& s) const;
 
-    /**
-     * @brief Human-readable execution plan: the steps of a first evaluation, in order.
-     *
-     * Each step computes one vector (named as in formula()) and lists its atomic operations:
-     * calls of component methods (addForce, applyJT, ...) with their factors, and vector
-     * operations (resetVec, vOp). For an operator, the steps marked with '*' depend on the seed:
-     * they are the only ones executed again when the operator is applied again.
-     */
-    static std::string executionPlan(const Scalar& s, const std::string& name = "E");
-    static std::string executionPlan(const Field& f, const std::string& name = "f");
-    static std::string executionPlan(const LinOp& op, const std::string& name = "A");
+    /// Runs linearize(op), unless the components and the vectors still hold this linearization:
+    /// a run linearized @p op, and no variable it depends on was assigned since.
+    void linearize(const LinOp& op);
 
-    /// Task list of the evaluation of @p roots, with the component method each task calls
-    /// (compact, for debugging the library: see executionPlan for a readable version).
-    static std::string describe(const sofa::type::vector<NodePtr>& roots);
-    static std::string describe(const LinOp& op);
-
-    /// Number of tasks executed since construction (instrumentation, e.g. to check caching).
-    [[nodiscard]] std::size_t nbExecutedTasks() const { return m_nbExecutedTasks; }
-
-    /// Low-level access, for tests and for solvers outside the library: out = op(in).
+    /// out = op(in). Linearizes @p op first if needed.
     void apply(const LinOp& op, core::MultiVecDerivId in, core::MultiVecDerivId out);
+
+    /// The plan of the statements, e.g. to print it.
+    const Plan& plan(const Statements& statements);
+
+    /// The vector of a tangent or cotangent variable.
+    core::MultiVecDerivId vectorOf(const Field& variable);
+
+    /// Number of calls of component methods since the construction.
+    [[nodiscard]] std::size_t nbComponentCalls() const { return m_nbComponentCalls; }
 
 private:
     friend class LinearSystem;
 
-    struct Slot
+    /// A plan, with its vectors.
+    struct Compiled
     {
-        core::MultiVecCoordId pointW;          ///< writable point vector (owned or bound)
-        core::MultiVecDerivId derivW;          ///< writable tangent/cotangent vector (owned or bound)
-        core::ConstMultiVecCoordId point;      ///< where to read the value (Point space)
-        core::ConstMultiVecDerivId deriv;      ///< where to read the value (Tangent, Cotangent)
-        SReal scalar { 0 };
-        bool allocated { false };              ///< pointW/derivW owned by the Program
-        bool bound { false };                  ///< the value is stored in a vector of the scene
-        bool evaluated { false };              ///< the value is up to date
-        bool linearized { false };             ///< the component holds the linearization of this node
+        Plan plan;
+        bool allocated { false };
+        std::map<int, sofa::type::vector<core::VecId>> kept; ///< ids of the Kept vectors, per state
+        sofa::type::vector<core::MultiVecCoordId> coords;    ///< ids of the vectors, at this run
+        sofa::type::vector<core::MultiVecDerivId> derivs;
+        sofa::type::vector<SReal> scalars;
     };
 
-    void run(const NodePtr& root);
-    /// Compute the value of @p node (or, with @p forLinearization, only call its component).
-    void execute(const Node& node, bool forLinearization = false);
+    /// The plan applying an operator: out <- op(seed)
+    struct Application
+    {
+        NodePtr out;
+        std::unique_ptr<Compiled> compiled;
+    };
 
-    /// out += value of @p node, for the ops whose component method adds to its output
-    /// (for a Gradient, out += force = -gradient).
-    void accumulate(const Node& node, core::MultiVecDerivId out);
+    Compiled& compiled(const Statements& statements);
+    Application& application(const LinOp& op);
+    void run(Compiled& c);
+    void execute(const Instruction& i, Compiled& c);
 
-    /// Is @p node computed by the Sum using it, directly in the vector of the sum?
-    bool isFused(const Node& node);
+    void allocate(Compiled& c);
+    void resolve(Compiled& c);
+    core::VecId newVector(core::behavior::BaseMechanicalState* state, bool point);
 
-    /// Execute a fused term: its component call adds into @p out, the vector of its sum.
-    void executeFused(const Node& node, core::MultiVecDerivId out);
-
-    void updateUsage();
-    void ensureLinearized(const Node* linearization);
-    Slot& slot(const Node* node) { return m_slots[node]; }
-    void allocate(const Node& node, Slot& s);
-    const Context::Binding* bindingOf(const Node& variable) const;
-
-    /// Evaluate every node of @p op which does not depend on its seed.
-    void linearize(const LinOp& op);
-
-    /// A writable vector holding the value of @p f (copied in an owned vector if needed).
-    core::MultiVecDerivId materialize(const Field& f);
-
-    /// Write @p source (read ids on the states of @p variable) into the variable.
-    void store(const Node& variable, const Slot& source);
-
-    /// Bookkeeping after the storage of @p variable changed outside of a task.
+    /// A variable has a new value. If it is a vector of the scene, it is pushed to the mapped states.
     void written(const Node& variable);
+
+    /// Are the vectors and the components holding what the plan imports from a linearization?
+    bool isReady(const Plan& plan);
+    bool isUpToDate(const Node* n, std::size_t tick);
+
+    struct Binding
+    {
+        core::MultiVecCoordId point;
+        core::MultiVecDerivId deriv;
+        bool scene { false }; ///< a vector of the scene: its new values are pushed to the mapped states
+    };
+    std::optional<Binding> bindingOf(const Node& variable) const; ///< of a variable not owned by the program
+    std::pair<core::MultiVecCoordId, core::MultiVecDerivId> ownedVector(const Node& variable);
 
     const Context& m_context;
     core::MechanicalParams m_mparams;
-    common::VectorOperations m_vop;
 
-    std::unordered_map<const Node*, Slot> m_slots;
-    std::unordered_map<const Node*, Graph::Usage> m_usage; ///< consumers of the nodes in use
-    std::map<const Node*, Context::Binding> m_overrides; ///< bindings of the seeds in apply()
+    std::map<sofa::type::vector<std::tuple<int, const Node*, const Node*>>, std::unique_ptr<Compiled>> m_plans;
+    std::map<std::pair<const Node*, const Node*>, Application> m_applications;
 
-    /// value -> variable holding it (set by assign)
-    std::map<const Node*, const Node*> m_storedIn;
+    std::map<const Node*, Binding> m_bindings; ///< bindings of the seeds and outputs of apply()
+    std::map<const Node*, std::pair<core::MultiVecCoordId, core::MultiVecDerivId>> m_owned;
+    std::map<std::pair<core::behavior::BaseMechanicalState*, bool>, sofa::type::vector<core::VecId>> m_pool;
+    sofa::type::vector<std::pair<core::behavior::BaseMechanicalState*, core::VecId>> m_allocated;
 
-    /// linearization currently held by a component, per kind of linearization
-    std::map<std::pair<const void*, Op>, const Node*> m_componentLinearization;
+    std::map<const Node*, SReal> m_values; ///< of the evaluated scalars
 
-    std::size_t m_nbExecutedTasks { 0 };
+    // What the linearizations hold. A tick counts the writes of the variables.
+    struct Held
+    {
+        const Node* node;
+        std::size_t tick;
+    };
+    struct Exported
+    {
+        core::MultiVecCoordId coord;
+        core::MultiVecDerivId deriv;
+        std::size_t tick;
+    };
+    std::size_t m_tick { 0 };
+    std::unordered_map<const Node*, std::size_t> m_writtenAt;   ///< tick of the last write of each variable
+    std::map<std::pair<const void*, char>, Held> m_held;         ///< linearization held by each component
+    std::map<const Node*, Exported> m_exported;                  ///< vectors kept by the linearizations
+    std::unordered_map<const Node*, sofa::type::vector<const Node*>> m_variablesOf;
+
+    std::size_t m_nbComponentCalls { 0 };
 };
 
 }  // namespace sofa::simulation::expression

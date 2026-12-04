@@ -69,7 +69,6 @@ NodePtr jvpRule(Graph& g, const Node& n, const type::vector<NodePtr>& d, const D
         case Op::Variable:
         case Op::Zero:
         case Op::Constant:
-        case Op::PreparePullbackDerivative: // no value: nothing to propagate
             return nullptr;
 
         case Op::Join:
@@ -94,6 +93,10 @@ NodePtr jvpRule(Graph& g, const Node& n, const type::vector<NodePtr>& d, const D
 
         case Op::Project:
             return d[0] ? g.project(d[0]) : nullptr;
+
+        case Op::SquaredNorm:
+            missing(0, "derivative of a squared norm (no dot product op yet)");
+            return nullptr;
 
         case Op::Map:
             // d phi(x) = J dx
@@ -152,7 +155,6 @@ type::vector<VjpContribution> vjpRule(Graph& g, const Node& n, const NodePtr& ct
         case Op::Variable:
         case Op::Zero:
         case Op::Constant:
-        case Op::PreparePullbackDerivative:
             break;
 
         case Op::Join:
@@ -172,6 +174,10 @@ type::vector<VjpContribution> vjpRule(Graph& g, const Node& n, const NodePtr& ct
 
         case Op::Project:
             result[0].value = g.project(ct);
+            break;
+
+        case Op::SquaredNorm:
+            result[0].missing = "derivative of a squared norm (no dot product op yet)";
             break;
 
         case Op::Map:
