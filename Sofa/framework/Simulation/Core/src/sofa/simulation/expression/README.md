@@ -550,12 +550,10 @@ With `printLog`, the component prints (for a force field `fem`, a mass `mass`, h
 
 ```
 R = 0.1*(hess fem(x; v) v + hess mass(x; v) v) + 0.1*M_mass(x) v + grad fem(x; v) + grad mass(x; v) + 50*M_mass(x) (v - v0)
-A(dv) = 0.1*(c1 + c2) + 0.1*c3 + 0.02*c1 + d_r grad fem(x; v) dv + 0.02*c2 + d_r grad mass(x; v) dv + 50*c3
-  where
-    c1 = hess fem(x; v) dv
-    c2 = hess mass(x; v) dv
-    c3 = M_mass(x) dv
+A(dv) = 50.1*M_mass(x) dv + (0.12*hess + d_r grad) fem(x; v) dv + (0.12*hess + d_r grad) mass(x; v) dv
 ```
+
+Read `A` as `(1/h + r_M) M + (h + r_K) H + B`, with `1/h + r_M = 50.1` and `h + r_K = 0.12`. The terms coming from the Rayleigh damping, from the retraction and from the dependence of the forces on `v` were collected (section 8.1). `(0.12*hess + d_r grad) fem(x; v) dv` is a single call: `fem.addDForce` with `kFactor = -0.12` and `bFactor = -1`. Applying `A` therefore costs three component calls.
 
 The plan of the statements of a Newton iteration, `{ assign(f, force), assign(b, rhs), linearize(A) }`:
 
@@ -611,7 +609,9 @@ Every component-call node is one call to a virtual method of a component.
 **Canonicalization.** The builders simplify as they build:
 
 - `scale(1, n) = n`, `scale(a, scale(b, n)) = scale(ab, n)`, `scale(a, 0) = 0`;
-- zeros are dropped from sums (nested sums are kept, so that a shared sum is computed once);
+- zeros are dropped from sums;
+- like terms are collected: `a n + b n = (a + b) n`, and two derivatives of the gradient of the same force field, at the same point and in the same direction, become one: `a hess psi t + b d_r grad psi t = (a hess + b d_r grad) psi t`, i.e. one call of `addDForce` with a kFactor and a bFactor;
+- a nested sum is expanded only if it has a term in common with the rest of the sum; otherwise it is kept, so that a shared sum is computed once;
 - linear operations pull scales out of their linear argument, and return zero for a zero argument.
 
 Differentiation therefore produces no trivially redundant terms.
@@ -740,7 +740,8 @@ Coefficients are accumulated per component and per kind. Each kind must have a s
 - **Parameters.** `grad(forces, parameters)` needs a parameter `Variable` kind, operations for the derivatives with respect to parameters, and an extension of the force field API.
 - **Performance.** Plans are compiled once, linear combinations are fused into the component calls, and the temporary vectors are reused. Not done yet:
   - no parallel execution of independent instructions (`TaskScheduler`);
-  - one traversal per component call: `aM + bB + cK` calls `addMDx` and `addDForce` separately, where SOFA solvers call `addMBKdx` once;
+  - `aM + bB + cK` calls `addMDx` and `addDForce` (with kFactor and bFactor) separately, where SOFA solvers call `addMBKdx` once;
+  - like terms are collected only when they are the same node or two derivatives of the same gradient: `M(u) + M(w)` is not rewritten `M(u + w)`;
   - a plan is looked up by its statements, in a map, at each run.
 - **Invalidation is explicit.** Changes made to the scene outside the program (by another component) are not detected. A future version could watch the Data counters of the bound vectors.
 

@@ -152,6 +152,7 @@ public:
 
 private:
     NodePtr make(Node&& node);
+    sofa::type::vector<NodePtr> collectLikeTerms(const sofa::type::vector<NodePtr>& terms);
 
     struct Key
     {

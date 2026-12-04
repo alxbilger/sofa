@@ -621,11 +621,46 @@ TEST_F(ExpressionBasics, FormulaOfABackwardEulerStep)
         "R = grad mass(p1; v) + grad psi(p1; v) + 100*M_mass(p1) (v - v0)\n"
         "  where\n"
         "    p1 = x0 (+) 0.01*v\n");
+    // the two derivatives of the gradient of each force field are collected: one call of
+    // addDForce, with kFactor and bFactor, as in SOFA
     EXPECT_EQ(expr::formula(A, "A"),
-        "A(dv) = 0.01*hess mass(p1; v) dv + d_r grad mass(p1; v) dv + 0.01*hess psi(p1; v) dv"
-        " + d_r grad psi(p1; v) dv + 100*M_mass(p1) dv\n"
+        "A(dv) = (0.01*hess + d_r grad) mass(p1; v) dv + (0.01*hess + d_r grad) psi(p1; v) dv + 100*M_mass(p1) dv\n"
         "  where\n"
         "    p1 = x0 (+) 0.01*v\n");
+}
+
+TEST_F(ExpressionBasics, LikeTermsAreCollected)
+{
+    expr::Context ctx(mappingGraph);
+    const auto x = ctx.point();
+    const auto v = ctx.tangent();
+    const auto dv = ctx.tangent("dv");
+    const auto g = expr::grad(ctx.potential(x, v), x);
+    const auto H = expr::grad(g, x);
+    const auto B = expr::grad(g, v);
+    const auto M = ctx.metric(x);
+
+    // same term: a n + b n = (a + b) n
+    EXPECT_EQ(expr::formula(0.5 * M(dv) + M(dv), "u"), "u = 1.5*M_mass(x) dv\n");
+    EXPECT_EQ(expr::formula(M(dv) - M(dv), "u"), "u = 0\n");
+
+    // derivatives of the same gradient in the same direction: one call of addDForce
+    EXPECT_EQ(expr::formula(0.1 * H(dv) + B(dv) + 0.02 * H(dv), "u"),
+        "u = (0.12*hess + d_r grad) mass(x; r) dv + (0.12*hess + d_r grad) psi(x; r) dv\n");
+
+    // a nested sum with a term in common is expanded (here, as far as needed), otherwise it is kept
+    EXPECT_EQ(expr::formula(0.1 * (H(dv) + M(dv)) + M(dv), "u"),
+        "u = 0.1*(hess mass(x; r) dv + hess psi(x; r) dv) + 1.1*M_mass(x) dv\n");
+    EXPECT_EQ(expr::formula(0.1 * (H(dv) + M(dv)) + B(v), "u"),
+        "u = 0.1*(M_mass(x) dv + hess mass(x; r) dv + hess psi(x; r) dv) + d_r grad mass(x; r) r + d_r grad psi(x; r) r\n");
+
+    // fewer calls: the operator of a backward Euler step with Rayleigh damping calls each component once
+    const auto A = 100 * M + 0.1 * M + B + 0.01 * H + 0.1 * H;
+    expr::Program program(ctx);
+    program.apply(A, core::vec_id::write_access::dx, core::vec_id::write_access::force);
+    const auto calls = program.nbComponentCalls();
+    program.apply(A, core::vec_id::write_access::dx, core::vec_id::write_access::force);
+    EXPECT_EQ(program.nbComponentCalls() - calls, 3u); // addMDx, and addDForce of mass and psi
 }
 
 }  // namespace

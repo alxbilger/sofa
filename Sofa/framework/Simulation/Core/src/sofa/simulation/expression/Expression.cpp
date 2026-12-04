@@ -182,6 +182,111 @@ NodePtr Graph::join(const type::vector<NodePtr>& pieces)
     return make(std::move(n));
 }
 
+/**
+ * Collects the terms of a sum which differ only by their factors:
+ * - a n + b n = (a + b) n;
+ * - a GD<a1,b1>(t) + b GD<a2,b2>(t) = GD<a a1 + b a2, a b1 + b b2>(t), for the same scalar function
+ *   at the same point: one call of addDForce, with a kFactor and a bFactor.
+ * A nested sum is expanded only if it has such a term in common with the other terms. Otherwise it
+ * is kept, so that it is computed once if it is shared.
+ */
+type::vector<NodePtr> Graph::collectLikeTerms(const type::vector<NodePtr>& terms)
+{
+    struct Term
+    {
+        SReal coef;
+        NodePtr node;
+    };
+    // the terms which can be collected have the same kind
+    using Kind = std::pair<const Node*, const Node*>;
+    const auto kindOf = [](const NodePtr& n) -> Kind
+    {
+        if (n->op == Op::GradientDerivative) return { n->linearization.get(), n->inputs[2].get() };
+        return { n.get(), nullptr };
+    };
+
+    type::vector<Term> flat;
+    for (const auto& t : terms)
+    {
+        const auto [coef, node] = splitScale(t);
+        flat.push_back({ coef, node });
+    }
+
+    // the kinds of the terms of a term, through its nested sums
+    std::function<void(const NodePtr&, std::set<Kind>&)> kindsIn = [&](const NodePtr& n, std::set<Kind>& kinds)
+    {
+        const NodePtr& u = splitScale(n).second;
+        if (u->isZero()) return;
+        if (u->op != Op::Sum) kinds.insert(kindOf(u));
+        else for (const auto& i : u->inputs) kindsIn(i, kinds);
+    };
+
+    // expand the nested sums having a term in common with another term
+    for (bool expanded = true; expanded;)
+    {
+        expanded = false;
+        type::vector<std::set<Kind>> kinds(flat.size());
+        std::map<Kind, int> count; // number of terms containing each kind
+        for (std::size_t k = 0; k < flat.size(); ++k)
+        {
+            kindsIn(flat[k].node, kinds[k]);
+            for (const auto& kind : kinds[k]) ++count[kind];
+        }
+        for (std::size_t k = 0; k < flat.size() && !expanded; ++k)
+        {
+            const Term t = flat[k];
+            const auto shared = [&](const Kind& kind) { return count[kind] > 1; };
+            if (t.node->op != Op::Sum || std::none_of(kinds[k].begin(), kinds[k].end(), shared)) continue;
+            flat.erase(flat.begin() + k);
+            for (const auto& i : t.node->inputs)
+            {
+                const auto [coef, node] = splitScale(i);
+                flat.push_back({ t.coef * coef, node });
+            }
+            expanded = true;
+        }
+    }
+
+    // collect
+    struct Group
+    {
+        Kind kind;
+        NodePtr node;
+        SReal coef { 0 };
+        SReal a { 0 }, b { 0 }; // factors of a GradientDerivative
+        int size { 0 };
+    };
+    type::vector<Group> groups;
+    for (const auto& t : flat)
+    {
+        if (t.node->isZero()) continue; // the domain of the sum is kept by the caller
+        const Kind kind = kindOf(t.node);
+        auto group = std::find_if(groups.begin(), groups.end(), [&](const Group& g) { return g.kind == kind; });
+        if (group == groups.end()) group = groups.insert(groups.end(), Group { kind, t.node });
+        group->coef += t.coef;
+        group->a += t.coef * t.node->factor;
+        group->b += t.coef * t.node->factor2;
+        ++group->size;
+    }
+
+    type::vector<NodePtr> result;
+    for (const auto& g : groups)
+    {
+        NodePtr term;
+        if (g.node->op == Op::GradientDerivative && g.size > 1)
+        {
+            const auto& in = g.node->inputs;
+            term = gradientDerivative(g.node->scalarFunction, in[0], in[1], in[2], g.a, g.b);
+        }
+        else
+        {
+            term = scale(g.coef, g.node);
+        }
+        if (!term->isZero()) result.push_back(term);
+    }
+    return result;
+}
+
 NodePtr Graph::sum(const type::vector<NodePtr>& terms)
 {
     // 1. the sum lives on the union of the states of its terms
@@ -202,6 +307,7 @@ NodePtr Graph::sum(const type::vector<NodePtr>& terms)
         else if (!t->isZero()) kept.push_back(t);
     }
     if (constant != 0) kept.push_back(this->constant(constant));
+    kept = collectLikeTerms(kept);
     if (kept.empty()) return zero(space, domain);
 
     // 3. a common factor goes out: a u + a v = a (u + v)

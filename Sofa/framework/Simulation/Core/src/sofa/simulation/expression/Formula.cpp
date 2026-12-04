@@ -262,7 +262,11 @@ std::pair<std::string, FormulaWriter::Precedence> FormulaWriter::expression(cons
             std::string op;
             if (n.factor == 1 && n.factor2 == 0) op = "hess ";
             else if (n.factor == 0 && n.factor2 == 1) op = "d_r grad ";
-            else op = "(" + number(n.factor) + "*hess + " + number(n.factor2) + "*d_r grad) ";
+            else
+            {
+                const auto times = [](SReal f) { return f == 1 ? std::string() : number(f) + "*"; };
+                op = "(" + times(n.factor) + "hess + " + times(n.factor2) + "d_r grad) ";
+            }
             return { op + psi() + "(" + arguments(n) + ") " + ref(n.inputs[2], Application), Application };
         }
         case Op::MetricProduct:
