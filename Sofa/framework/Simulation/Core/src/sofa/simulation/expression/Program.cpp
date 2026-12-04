@@ -132,10 +132,12 @@ void Program::assign(const Field& variable, const Field& value)
     store(var, slot(value.node().get()));
     written(var);
 
-    // From now on, the value is read from the variable (unless the value depends on it, as in
-    // v <- v + dv: the value changed with the assignment)
+    // From now on, the value is read from the variable, unless:
+    // - the value is itself a variable: it keeps its own storage (saved <- x is a copy, x is
+    //   still x and may change independently)
+    // - the value depends on the variable, as in v <- v + dv: it changed with the assignment
     const auto deps = topologicalOrder({value.node()}, true);
-    if (value.node().get() != &var && std::find(deps.begin(), deps.end(), &var) == deps.end())
+    if (value.node()->op != Op::Variable && std::find(deps.begin(), deps.end(), &var) == deps.end())
     {
         m_storedIn[value.node().get()] = &var;
         Slot& v = slot(value.node().get()); // read from the variable from now on
