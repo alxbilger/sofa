@@ -60,12 +60,18 @@ public:
     Data<unsigned int> d_maxNbIterationsLineSearch; ///< Maximum number of halvings of the step in the line search
     Data<SReal> d_sufficientDecrease; ///< Armijo constant: the step is accepted if Phi decreases by at least this fraction of the linear prediction
 
+    /// Newton iterations with a line search, until the projected gradient of Phi vanishes
     void integrate(const core::ExecParams* params, SReal dt, sofa::core::MultiVecCoordId xResult, sofa::core::MultiVecDerivId vResult) override;
 
+    /// Assembles the Hessian of Phi, if the linear solver needs a matrix
     void computeLHS(bool firstIteration = false) override;
+    /// Computes the forces, b = -P grad Phi, Phi, and linearizes the Hessian, in one run
     void computeRHS(bool firstIteration = false) override;
+    /// Squared norm of b
     SReal evaluateResidual() override;
+    /// Solves Hessian * dv = b
     void solveLinearEquation() override;
+    /// v += alpha dv, and x = x0 (+) h v (integrate uses the line search instead)
     void updateStatesFromLinearSolution(SReal alpha, bool firstIteration = false) override;
 
     SReal getVelocityIntegrationFactor() const override { return 1; }
