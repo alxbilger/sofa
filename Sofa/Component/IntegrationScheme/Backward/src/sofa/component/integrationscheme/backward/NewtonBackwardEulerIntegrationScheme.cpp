@@ -41,6 +41,7 @@ struct NewtonBackwardEulerIntegrationScheme::Model
     expr::Field x0, v0, dv;  // owned by the program
     expr::Field xOfV, force, rhs;
     std::unique_ptr<expr::LinearSystem> system;
+    std::string formulas; ///< human-readable residual and operator
 
     Model(const simulation::MappingGraph& graph, core::MultiVecCoordId xResult, core::MultiVecDerivId vResult,
           SReal h, SReal rM, SReal rK, core::behavior::LinearSolver* solver)
@@ -61,7 +62,9 @@ struct NewtonBackwardEulerIntegrationScheme::Model
 
         force = -expr::substitute(g, x, xOfV);
         rhs = ctx.project(-Rv);
-        system = std::make_unique<expr::LinearSystem>(program, expr::grad(Rv, v, neglect), solver);
+        const auto A = expr::grad(Rv, v, neglect);
+        system = std::make_unique<expr::LinearSystem>(program, A, solver);
+        formulas = expr::formula(Rv, "R") + expr::formula(A, "A");
     }
 };
 
@@ -88,6 +91,7 @@ void NewtonBackwardEulerIntegrationScheme::doSetupIntegrationStep(const core::Ex
     m.program.assign(m.v, m.v0);
     m.program.assign(m.x, m.xOfV);
 
+    msg_info() << "Residual and Newton operator:" << msgendl << m.formulas;
     msg_info_when(!m.neglectedTerms.empty()) << "Neglected terms:" << msgendl
         << sofa::helper::join(m.neglectedTerms.begin(), m.neglectedTerms.end(), msgendl);
 }
