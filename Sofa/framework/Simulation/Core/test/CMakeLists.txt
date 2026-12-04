@@ -3,6 +3,7 @@ cmake_minimum_required(VERSION 3.22)
 project(Sofa.Simulation.Core_test)
 
 set(SOURCE_FILES
+    Expression_test.cpp
     Colors_test.cpp
     DifferentialOperations_test.cpp
     MappingGraph_test.cpp

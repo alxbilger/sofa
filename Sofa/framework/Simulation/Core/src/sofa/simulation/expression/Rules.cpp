@@ -1,0 +1,229 @@
+/******************************************************************************
+*                 SOFA, Simulation Open-Framework Architecture                *
+*                    (c) 2006 INRIA, USTL, UJF, CNRS, MGH                     *
+*                                                                             *
+* This program is free software; you can redistribute it and/or modify it     *
+* under the terms of the GNU Lesser General Public License as published by    *
+* the Free Software Foundation; either version 2.1 of the License, or (at     *
+* your option) any later version.                                             *
+*                                                                             *
+* This program is distributed in the hope that it will be useful, but WITHOUT *
+* ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or       *
+* FITNESS FOR A PARTICULAR PURPOSE. See the GNU Lesser General Public License *
+* for more details.                                                           *
+*                                                                             *
+* You should have received a copy of the GNU Lesser General Public License    *
+* along with this program. If not, see <http://www.gnu.org/licenses/>.        *
+*******************************************************************************
+* Authors: The SOFA Team and external contributors (see Authors.txt)          *
+*                                                                             *
+* Contact information: contact@sofa-framework.org                             *
+******************************************************************************/
+#include <sofa/simulation/expression/Rules.h>
+
+namespace sofa::simulation::expression
+{
+
+Space tangentSpaceOf(Space space)
+{
+    return space == Space::Point ? Space::Tangent : space;
+}
+
+void handleMissingRule(const Node& node, const std::string& reason, const DiffOptions& options)
+{
+    const std::string message = "expression: no differentiation rule for " + node.label() + ": " + reason;
+    if (options.missingRulePolicy == MissingRulePolicy::Throw)
+    {
+        throw MissingRuleError(message);
+    }
+    if (options.neglectedTerms)
+    {
+        options.neglectedTerms->push_back(message);
+    }
+}
+
+namespace
+{
+/// Sum of the non-null terms, nullptr if all are null.
+NodePtr sumOf(Graph& g, const type::vector<NodePtr>& terms)
+{
+    type::vector<NodePtr> nonNull;
+    for (const auto& t : terms)
+    {
+        if (t) nonNull.push_back(t);
+    }
+    return nonNull.empty() ? nullptr : g.sum(nonNull);
+}
+}  // namespace
+
+NodePtr jvpRule(Graph& g, const Node& n, const type::vector<NodePtr>& d, const DiffOptions& options)
+{
+    const auto& in = n.inputs;
+    auto missing = [&](std::size_t i, const char* reason)
+    {
+        if (d[i]) handleMissingRule(n, reason, options);
+    };
+
+    switch (n.op)
+    {
+        case Op::Variable:
+        case Op::Zero:
+        case Op::Constant:
+        case Op::PreparePullbackDerivative: // no value: nothing to propagate
+            return nullptr;
+
+        case Op::Join:
+        {
+            type::vector<NodePtr> pieces;
+            for (std::size_t i = 0; i < in.size(); ++i)
+            {
+                pieces.push_back(d[i] ? d[i] : g.zero(tangentSpaceOf(in[i]->space), in[i]->states));
+            }
+            return g.join(pieces);
+        }
+        case Op::Sum:
+            return sumOf(g, d);
+
+        case Op::Scale:
+            return d[0] ? g.scale(n.factor, d[0]) : nullptr;
+
+        case Op::Retract:
+            // differential of x (+) t taken as the identity (exact on vector spaces; the usual
+            // first-order approximation on Lie groups)
+            return sumOf(g, { d[0], d[1] });
+
+        case Op::Project:
+            return d[0] ? g.project(d[0]) : nullptr;
+
+        case Op::Map:
+            // d phi(x) = J dx
+            return d[0] ? g.pushforward(n.mapping, in[0], d[0]) : nullptr;
+
+        case Op::Pushforward:
+            // d(J(x) t) = J dt + (dJ/dx . dx) t
+            missing(0, "derivative of the pushforward with respect to the point (second derivative of the map applied to two tangents)");
+            return d[1] ? g.pushforward(n.mapping, in[0], d[1]) : nullptr;
+
+        case Op::Pullback:
+            // d(J(x)^T c) = J^T dc + d(J^T c)/dx . dx
+            return sumOf(g, {
+                d[1] ? g.pullback(n.mapping, in[0], d[1]) : nullptr,
+                d[0] ? g.pullbackDerivative(n.mapping, in[0], in[1], d[0]) : nullptr });
+
+        case Op::PullbackDerivative:
+            // bilinear in (c, t)
+            missing(0, "third derivative of the map");
+            return sumOf(g, {
+                d[2] ? g.pullbackDerivative(n.mapping, in[0], in[1], d[2]) : nullptr,
+                d[1] ? g.pullbackDerivative(n.mapping, in[0], d[1], in[2]) : nullptr });
+
+        case Op::Value:
+            // would be <g(y, r), dy>: requires a dot product op between a cotangent and a tangent
+            missing(0, "directional derivative of a scalar value (no dot product op yet): use the reverse mode");
+            return nullptr;
+
+        case Op::Gradient:
+            // dg = dg/dy dy + dg/dr dr
+            return sumOf(g, {
+                d[0] ? g.gradientDerivative(n.scalarFunction, in[0], in[1], d[0], 1, 0) : nullptr,
+                d[1] ? g.gradientDerivative(n.scalarFunction, in[0], in[1], d[1], 0, 1) : nullptr });
+
+        case Op::GradientDerivative:
+            // linear in t
+            missing(0, "third derivative of the scalar function");
+            missing(1, "derivative of dg/dr with respect to the rate");
+            return d[2] ? g.gradientDerivative(n.scalarFunction, in[0], in[1], d[2], n.factor, n.factor2) : nullptr;
+
+        case Op::MetricProduct:
+            // linear in t
+            missing(0, "derivative of the metric with respect to the point");
+            return d[1] ? g.metricProduct(n.metric, in[0], d[1]) : nullptr;
+    }
+    return nullptr;
+}
+
+type::vector<VjpContribution> vjpRule(Graph& g, const Node& n, const NodePtr& ct)
+{
+    const auto& in = n.inputs;
+    type::vector<VjpContribution> result(in.size());
+
+    switch (n.op)
+    {
+        case Op::Variable:
+        case Op::Zero:
+        case Op::Constant:
+        case Op::PreparePullbackDerivative:
+            break;
+
+        case Op::Join:
+        case Op::Sum:
+            // each input only reads the states it lives on
+            for (auto& r : result) r.value = ct;
+            break;
+
+        case Op::Scale:
+            result[0].value = g.scale(n.factor, ct);
+            break;
+
+        case Op::Retract:
+            result[0].value = ct;
+            result[1].value = ct;
+            break;
+
+        case Op::Project:
+            result[0].value = g.project(ct);
+            break;
+
+        case Op::Map:
+            result[0].value = g.pullback(n.mapping, in[0], ct);
+            break;
+
+        case Op::Pushforward:
+            result[0].missing = "derivative of the pushforward with respect to the point";
+            result[1].value = g.pullback(n.mapping, in[0], ct);
+            break;
+
+        case Op::Pullback:
+            result[0].value = g.pullbackDerivative(n.mapping, in[0], in[1], ct); // symmetric
+            result[1].value = g.pushforward(n.mapping, in[0], ct);
+            break;
+
+        case Op::PullbackDerivative:
+            result[0].missing = "third derivative of the map";
+            result[1].missing = "derivative of the pullback derivative with respect to the cotangent";
+            result[2].value = g.pullbackDerivative(n.mapping, in[0], in[1], ct); // symmetric
+            break;
+
+        case Op::Value:
+            // the cotangent of a scalar is a scalar: only constant seeds are supported for now
+            if (ct->op == Op::Constant)
+            {
+                result[0].value = g.scale(ct->factor, g.gradient(n.scalarFunction, in[0], in[1]));
+            }
+            else
+            {
+                result[0].missing = "non-constant cotangent of a scalar value";
+            }
+            // the value does not depend on the rate
+            break;
+
+        case Op::Gradient:
+            result[0].value = g.gradientDerivative(n.scalarFunction, in[0], in[1], ct, 1, 0); // symmetric
+            result[1].value = g.gradientDerivative(n.scalarFunction, in[0], in[1], ct, 0, 1); // assumed symmetric
+            break;
+
+        case Op::GradientDerivative:
+            result[0].missing = "third derivative of the scalar function";
+            result[1].missing = "derivative of dg/dr with respect to the rate";
+            result[2].value = g.gradientDerivative(n.scalarFunction, in[0], in[1], ct, n.factor, n.factor2);
+            break;
+
+        case Op::MetricProduct:
+            result[0].missing = "derivative of the metric with respect to the point";
+            result[1].value = g.metricProduct(n.metric, in[0], ct); // symmetric
+            break;
+    }
+    return result;
+}
+
+}  // namespace sofa::simulation::expression
