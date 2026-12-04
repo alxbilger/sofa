@@ -26,6 +26,7 @@
 namespace sofa::component::integrationscheme::backward
 {
 
+extern void registerNewtonBackwardEulerIntegrationScheme(sofa::core::ObjectFactory* factory);
 extern void registerEulerImplicitIntegrationScheme(sofa::core::ObjectFactory* factory);
 extern void registerNewmarkIntegrationScheme(sofa::core::ObjectFactory* factory);
 extern void registerBDFIntegrationScheme(sofa::core::ObjectFactory* factory);
@@ -56,6 +57,7 @@ const char* getModuleVersion()
 
 void registerObjects(sofa::core::ObjectFactory* factory)
 {
+    registerNewtonBackwardEulerIntegrationScheme(factory);
     registerEulerImplicitIntegrationScheme(factory);
     registerNewmarkIntegrationScheme(factory);
     registerBDFIntegrationScheme(factory);

@@ -3,6 +3,7 @@ cmake_minimum_required(VERSION 3.22)
 project(Sofa.Component.IntegrationScheme.Backward_test)
 
 set(SOURCE_FILES
+    NewtonBackwardEulerIntegrationScheme_test.cpp
     BDFIntegrationScheme_test.cpp
     EulerImplicitIntegrationSchemeDynamic_test.cpp
     EulerImplicitIntegrationSchemeStatic_test.cpp
