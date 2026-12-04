@@ -136,7 +136,7 @@ program.assign(x, expr::retract(x0, h * v));
 - it writes the result into the storage of `variable`;
 - if the variable is bound to the scene, it **propagates the value to the mapped states** (pushforward), so that other components (collision, visual, assembly) see a consistent scene;
 - it invalidates only the cached values that depend on the variable;
-- it records that `value` is now stored in `variable`, so later evaluations of `value` read the variable instead of recomputing it. This record is dropped when a variable that `value` depends on is assigned.
+- if `value` is a computed expression, such as `x0 ⊕ h·v`, it records that `value` is now stored in `variable`, so later evaluations of `value` read the variable instead of recomputing it. This record is dropped when a variable that `value` depends on is assigned. If `value` is itself a variable (`assign(saved, x)`), nothing is recorded: it is a plain copy, and both variables keep their own storage.
 
 ### 2.5 Solving linear systems
 
@@ -355,7 +355,7 @@ A variable bound to the scene uses the scene vector. Other nodes own a vector, a
 - `assign(var, ...)` and `LinearSystem::solve` call `written(var)`, which invalidates only the nodes depending on `var`, through inputs, linearization edges and stored values;
 - `apply(op, in, out)` re-evaluates only the nodes depending on the seed. The linearization (forces, maps, geometric stiffness) is reused across applications, which is what makes matrix-free iterations cheap.
 
-**Stored values.** After `assign(x, xOfV)`, the program records that `xOfV` is stored in `x`, and the slot of `xOfV` reads the vector of `x`. Everything computed from `xOfV` then reads the scene: the components are linearized at the state the scene holds. The record is dropped when `x` or a dependency of `xOfV` is written; the node then computes into its own vector again.
+**Stored values.** After `assign(x, xOfV)`, the program records that `xOfV` is stored in `x`, and the slot of `xOfV` reads the vector of `x`. Everything computed from `xOfV` then reads the scene: the components are linearized at the state the scene holds. The record is dropped when `x` or a dependency of `xOfV` is written; the node then computes into its own vector again. Variables are never recorded this way, since they already have storage: `assign(saved, x)` is a copy.
 
 ### 5.6 Lowering an operator to a linear solver (`LinearSystem.cpp`)
 
@@ -410,4 +410,5 @@ Coefficients are accumulated per component and per kind. Each kind must have a s
 | `Context.h/.cpp` | variables, `potential`, `metric`, `project`, built from a `MappingGraph` |
 | `Program.h/.cpp` | evaluation: storage, scheduling, lowering to component calls, caching, `assign` |
 | `LinearSystem.h/.cpp` | lowering of an operator to a SOFA `LinearSolver` |
+| `../../../../test/ExpressionBasics_test.cpp` | small tests, one concept each, on a single state (good examples to start with) |
 | `../../../../test/Expression_test.cpp` | unit tests on a mapped scene (`X --SquareMapping--> Y`) checked against analytic values |

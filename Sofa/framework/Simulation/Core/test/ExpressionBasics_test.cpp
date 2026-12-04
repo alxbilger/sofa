@@ -1,0 +1,535 @@
+/******************************************************************************
+*                 SOFA, Simulation Open-Framework Architecture                *
+*                    (c) 2006 INRIA, USTL, UJF, CNRS, MGH                     *
+*                                                                             *
+* This program is free software; you can redistribute it and/or modify it     *
+* under the terms of the GNU Lesser General Public License as published by    *
+* the Free Software Foundation; either version 2.1 of the License, or (at     *
+* your option) any later version.                                             *
+*                                                                             *
+* This program is distributed in the hope that it will be useful, but WITHOUT *
+* ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or       *
+* FITNESS FOR A PARTICULAR PURPOSE. See the GNU Lesser General Public License *
+* for more details.                                                           *
+*                                                                             *
+* You should have received a copy of the GNU Lesser General Public License    *
+* along with this program. If not, see <http://www.gnu.org/licenses/>.        *
+*******************************************************************************
+* Authors: The SOFA Team and external contributors (see Authors.txt)          *
+*                                                                             *
+* Contact information: contact@sofa-framework.org                             *
+******************************************************************************/
+#include <gtest/gtest.h>
+#include <sofa/component/statecontainer/MechanicalObject.h>
+#include <sofa/core/MechanicalParams.h>
+#include <sofa/core/behavior/ForceField.h>
+#include <sofa/core/behavior/Mass.h>
+#include <sofa/core/behavior/ProjectiveConstraintSet.h>
+#include <sofa/defaulttype/VecTypes.h>
+#include <sofa/simulation/MappingGraph.h>
+#include <sofa/simulation/Node.h>
+#include <sofa/simulation/Simulation.h>
+#include <sofa/simulation/expression/Expressions.h>
+
+/**
+ * Small tests of the expression library, one concept per test, on the simplest scene:
+ *
+ *   X: one state with 2 dofs (1D), no mapping
+ *   - psi(x; r) = sum_i 1/2 a (x_i - p)^2,   generalized gradient g = a (x - p) + d r
+ *   - metric (mass): M = m I
+ *   - projection: the dof 0 is fixed
+ *
+ * They are meant to be read as examples. See README.md in sofa/simulation/expression.
+ */
+namespace sofa
+{
+
+namespace
+{
+
+using DataTypes = defaulttype::Vec1Types;
+using Coord = DataTypes::Coord;
+using Deriv = DataTypes::Deriv;
+using MechanicalObject1D = component::statecontainer::MechanicalObject<DataTypes>;
+namespace expr = simulation::expression;
+
+/// psi(x; r) = sum_i 1/2 a (x_i - p)^2 ; SOFA computes f = -g = -(a (x - p) + d r)
+class Quadratic : public core::behavior::ForceField<DataTypes>
+{
+public:
+    SOFA_CLASS(Quadratic, SOFA_TEMPLATE(core::behavior::ForceField, DataTypes));
+    SReal a { 1 }, p { 0 }, d { 0 };
+
+    void addForce(const core::MechanicalParams*, DataVecDeriv& f, const DataVecCoord& x, const DataVecDeriv& v) override
+    {
+        auto F = helper::getWriteAccessor(f);
+        const auto X = helper::getReadAccessor(x);
+        const auto V = helper::getReadAccessor(v);
+        for (std::size_t i = 0; i < X.size(); ++i)
+            F[i][0] -= a * (X[i][0] - p) + (i < V.size() ? d * V[i][0] : 0);
+    }
+    SReal getPotentialEnergy(const core::MechanicalParams*, const DataVecCoord& x) const override
+    {
+        SReal e = 0;
+        for (const auto& xi : helper::getReadAccessor(x)) e += 0.5 * a * (xi[0] - p) * (xi[0] - p);
+        return e;
+    }
+protected:
+    void doAddDForce(const core::MechanicalParams* mparams, const AddDForceVectors& vectors) override
+    {
+        auto DF = helper::getWriteAccessor(vectors.df);
+        const auto DX = helper::getReadAccessor(vectors.dx);
+        for (std::size_t i = 0; i < DX.size(); ++i)
+            DF[i][0] -= (mparams->kFactor() * a + mparams->bFactor() * d) * DX[i][0];
+    }
+};
+
+/// M = m I (no gravity)
+class ConstantMetric : public core::behavior::Mass<DataTypes>
+{
+public:
+    SOFA_CLASS(ConstantMetric, SOFA_TEMPLATE(core::behavior::Mass, DataTypes));
+    SReal m { 1 };
+
+    void addMDx(const core::MechanicalParams*, DataVecDeriv& f, const DataVecDeriv& dx, SReal factor) override
+    {
+        auto F = helper::getWriteAccessor(f);
+        const auto DX = helper::getReadAccessor(dx);
+        for (std::size_t i = 0; i < DX.size(); ++i) F[i][0] += factor * m * DX[i][0];
+    }
+    void addForce(const core::MechanicalParams*, DataVecDeriv&, const DataVecCoord&, const DataVecDeriv&) override {}
+    bool isDiagonal() const override { return true; }
+    SReal getPotentialEnergy(const core::MechanicalParams*, const DataVecCoord&) const override { return 0; }
+protected:
+    void doAddDForce(const core::MechanicalParams*, const AddDForceVectors&) override {}
+};
+
+/// The dof 0 is fixed: its component of tangents and cotangents is zeroed.
+class FixFirstDof : public core::behavior::ProjectiveConstraintSet<DataTypes>
+{
+public:
+    SOFA_CLASS(FixFirstDof, SOFA_TEMPLATE(core::behavior::ProjectiveConstraintSet, DataTypes));
+
+    void projectResponse(const core::MechanicalParams*, DataVecDeriv& dx) override
+    {
+        helper::getWriteAccessor(dx)[0] = Deriv(0);
+    }
+    void projectVelocity(const core::MechanicalParams*, DataVecDeriv& v) override
+    {
+        helper::getWriteAccessor(v)[0] = Deriv(0);
+    }
+    void projectPosition(const core::MechanicalParams*, DataVecCoord&) override {}
+    void projectJacobianMatrix(const core::MechanicalParams*, DataMatrixDeriv&) override {}
+};
+
+class ExpressionBasics : public ::testing::Test
+{
+protected:
+    static constexpr SReal a = 3, p = 0.5, d = 0.25, m = 2;
+    static constexpr SReal x0[2] = { 2, -1 };   // positions
+    static constexpr SReal v0[2] = { 0.5, -0.3 }; // velocities
+
+    simulation::Node::SPtr root;
+    MechanicalObject1D::SPtr mo;
+    simulation::MappingGraph mappingGraph;
+    core::MechanicalParams mparams { *core::ExecParams::defaultInstance() };
+
+    void SetUp() override
+    {
+        root = simulation::getSimulation()->createNewNode("root");
+        mo = core::objectmodel::New<MechanicalObject1D>();
+        mo->setName("x");
+        mo->resize(2);
+        root->addObject(mo);
+
+        auto psi = core::objectmodel::New<Quadratic>();
+        psi->a = a; psi->p = p; psi->d = d;
+        root->addObject(psi);
+        auto mass = core::objectmodel::New<ConstantMetric>();
+        mass->m = m;
+        root->addObject(mass);
+
+        root->init(core::ExecParams::defaultInstance());
+        mappingGraph.build(root.get());
+
+        mo->vRealloc(&mparams, core::vec_id::write_access::force);
+        mo->vRealloc(&mparams, core::vec_id::write_access::dx);
+        for (int i = 0; i < 2; ++i)
+        {
+            (*mo->writePositions())[i] = Coord(x0[i]);
+            (*mo->writeVelocities())[i] = Deriv(v0[i]);
+        }
+    }
+
+    void addProjection()
+    {
+        root->addObject(core::objectmodel::New<FixFirstDof>());
+        root->init(core::ExecParams::defaultInstance());
+        mappingGraph.build(root.get());
+    }
+
+    SReal read(core::ConstVecId id, int i) const
+    {
+        if (id.type == core::V_COORD)
+            return helper::getReadAccessor(*mo->read(core::ConstVecCoordId(id)))[i][0];
+        return helper::getReadAccessor(*mo->read(core::ConstVecDerivId(id)))[i][0];
+    }
+    SReal force(int i) const { return read(core::vec_id::read_access::force, i); }
+    SReal position(int i) const { return read(core::vec_id::read_access::position, i); }
+
+    static SReal energyAt(SReal x_0, SReal x_1)
+    {
+        return 0.5 * a * ((x_0 - p) * (x_0 - p) + (x_1 - p) * (x_1 - p));
+    }
+};
+
+/*************************************************************************************
+ * Expressions are symbolic: building them evaluates nothing
+ *************************************************************************************/
+
+TEST_F(ExpressionBasics, BuildingExpressionsEvaluatesNothing)
+{
+    expr::Context ctx(mappingGraph);
+    const auto x = ctx.point();
+    const auto E = ctx.potential(x);
+    const auto g = expr::grad(E, x);
+    const auto H = expr::grad(g, x);
+
+    expr::Program program(ctx);
+    EXPECT_EQ(program.nbExecutedTasks(), 0u); // no component was called yet
+
+    program.evaluate(E);
+    EXPECT_GT(program.nbExecutedTasks(), 0u); // now it was
+}
+
+TEST_F(ExpressionBasics, EachExpressionHasASpace)
+{
+    expr::Context ctx(mappingGraph);
+    const auto x = ctx.point();
+    const auto v = ctx.tangent();
+    const auto E = ctx.potential(x);
+    const auto g = expr::grad(E, x);
+    const auto H = expr::grad(g, x);
+
+    EXPECT_EQ(x.space(), expr::Space::Point);
+    EXPECT_EQ(v.space(), expr::Space::Tangent);
+    EXPECT_EQ(E.node()->space, expr::Space::Scalar);
+    EXPECT_EQ(g.space(), expr::Space::Cotangent);      // a gradient is a linear form on tangents
+    EXPECT_EQ(H(v).space(), expr::Space::Cotangent);   // the Hessian maps tangents to cotangents
+    EXPECT_EQ(expr::retract(x, v).space(), expr::Space::Point);
+}
+
+TEST_F(ExpressionBasics, IdenticalExpressionsAreTheSameNode)
+{
+    // Nodes are hash-consed: building the same thing twice gives the same node. This is what
+    // lets a derivative share the evaluation of the function it derives.
+    expr::Context ctx(mappingGraph);
+    const auto x = ctx.point("x");
+    EXPECT_EQ(ctx.point("x").node(), x.node());          // variables are identified by name
+    EXPECT_NE(ctx.point("other").node(), x.node());
+
+    const auto g1 = expr::grad(ctx.potential(x), x);
+    const auto g2 = expr::grad(ctx.potential(x), x);
+    EXPECT_EQ(g1.node(), g2.node());
+}
+
+TEST_F(ExpressionBasics, BuildersSimplifyTrivialExpressions)
+{
+    expr::Context ctx(mappingGraph);
+    const auto x = ctx.point();
+    const auto g = expr::grad(ctx.potential(x), x);
+
+    EXPECT_EQ((1 * g).node(), g.node());                   // scale by 1 is the identity
+    EXPECT_EQ((2 * (3 * g)).node(), (6 * g).node());       // nested scales are merged
+    EXPECT_TRUE((0 * g).node()->isZero());                 // scale by 0 is zero
+    EXPECT_EQ((g + 0 * g).node(), g.node());               // zero terms are dropped
+}
+
+/*************************************************************************************
+ * Evaluation: the Program calls the components
+ *************************************************************************************/
+
+TEST_F(ExpressionBasics, EvaluateTheEnergy)
+{
+    expr::Context ctx(mappingGraph);
+    const auto x = ctx.point();          // bound to vec_id::position
+    const auto E = ctx.potential(x);
+
+    expr::Program program(ctx);
+    EXPECT_NEAR(program.evaluate(E), energyAt(x0[0], x0[1]), 1e-12);
+}
+
+TEST_F(ExpressionBasics, AssignTheGradientToTheForceVector)
+{
+    expr::Context ctx(mappingGraph);
+    const auto x = ctx.point();
+    const auto f = ctx.cotangent("f");   // bound to vec_id::force
+    const auto g = expr::grad(ctx.potential(x), x);
+
+    expr::Program program(ctx);
+    program.assign(f, -g);               // forces are the opposite of the gradient
+
+    for (int i = 0; i < 2; ++i)
+        EXPECT_NEAR(force(i), -a * (x0[i] - p), 1e-12);
+}
+
+TEST_F(ExpressionBasics, ApplyTheHessianMatrixFree)
+{
+    expr::Context ctx(mappingGraph);
+    const auto x = ctx.point();
+    const auto H = expr::grad(expr::grad(ctx.potential(x), x), x); // lazy operator
+
+    expr::Program program(ctx);
+    auto dx = mo->writeOnlyDx();
+    (*dx)[0] = Deriv(1); (*dx)[1] = Deriv(-2);
+    program.apply(H, core::vec_id::write_access::dx, core::vec_id::write_access::force);
+
+    EXPECT_NEAR(force(0), a * 1, 1e-12);
+    EXPECT_NEAR(force(1), a * -2, 1e-12);
+}
+
+TEST_F(ExpressionBasics, SquaredNormOfAField)
+{
+    expr::Context ctx(mappingGraph);
+    const auto x = ctx.point();
+    const auto g = expr::grad(ctx.potential(x), x);
+
+    expr::Program program(ctx);
+    const SReal g0 = a * (x0[0] - p), g1 = a * (x0[1] - p);
+    EXPECT_NEAR(program.squaredNorm(g), g0 * g0 + g1 * g1, 1e-12);
+}
+
+/*************************************************************************************
+ * Variables and assignments
+ *************************************************************************************/
+
+TEST_F(ExpressionBasics, AssignToABoundVariableWritesTheScene)
+{
+    expr::Context ctx(mappingGraph);
+    const auto x = ctx.point();          // vec_id::position
+    const auto v = ctx.tangent();        // vec_id::velocity
+
+    expr::Program program(ctx);
+    program.assign(x, expr::retract(x, v)); // x <- x + v
+
+    for (int i = 0; i < 2; ++i)
+        EXPECT_NEAR(position(i), x0[i] + v0[i], 1e-12);
+}
+
+TEST_F(ExpressionBasics, AnOwnedVariableIsACopy)
+{
+    expr::Context ctx(mappingGraph);
+    const auto x = ctx.point();
+    const auto v = ctx.tangent();
+    const auto saved = ctx.newPoint("saved"); // storage owned by the Program
+
+    expr::Program program(ctx);
+    program.assign(saved, x);                 // copy of the current positions
+    program.assign(x, expr::retract(x, v));   // the scene moves...
+    for (int i = 0; i < 2; ++i)
+        EXPECT_NEAR(position(i), x0[i] + v0[i], 1e-12);
+
+    // ... the copy does not
+    EXPECT_NEAR(program.evaluate(ctx.potential(saved)), energyAt(x0[0], x0[1]), 1e-12);
+    EXPECT_NEAR(program.evaluate(ctx.potential(x)), energyAt(x0[0] + v0[0], x0[1] + v0[1]), 1e-12);
+}
+
+TEST_F(ExpressionBasics, AnOwnedVariableStartsAtZero)
+{
+    expr::Context ctx(mappingGraph);
+    const auto t = ctx.newTangent("t");
+
+    expr::Program program(ctx);
+    EXPECT_EQ(program.squaredNorm(t), 0);
+}
+
+/*************************************************************************************
+ * Caching
+ *************************************************************************************/
+
+TEST_F(ExpressionBasics, AValueIsComputedOnceUntilItsInputsChange)
+{
+    expr::Context ctx(mappingGraph);
+    const auto x = ctx.point();
+    const auto v = ctx.tangent();
+    const auto t = ctx.newTangent("t");
+    const auto E = ctx.potential(x);
+
+    expr::Program program(ctx);
+    program.evaluate(E);
+    auto tasks = program.nbExecutedTasks();
+
+    program.evaluate(E);                       // cached
+    EXPECT_EQ(program.nbExecutedTasks(), tasks);
+
+    program.assign(t, v);                      // E does not depend on t: still cached
+    tasks = program.nbExecutedTasks();
+    program.evaluate(E);
+    EXPECT_EQ(program.nbExecutedTasks(), tasks);
+
+    program.assign(x, expr::retract(x, v));    // E depends on x: recomputed
+    tasks = program.nbExecutedTasks();
+    EXPECT_NEAR(program.evaluate(E), energyAt(x0[0] + v0[0], x0[1] + v0[1]), 1e-12);
+    EXPECT_GT(program.nbExecutedTasks(), tasks);
+}
+
+TEST_F(ExpressionBasics, ApplyingAnOperatorAgainReusesItsLinearization)
+{
+    expr::Context ctx(mappingGraph);
+    const auto x = ctx.point();
+    const auto H = expr::grad(expr::grad(ctx.potential(x), x), x);
+
+    expr::Program program(ctx);
+    program.apply(H, core::vec_id::write_access::dx, core::vec_id::write_access::force);
+    const auto first = program.nbExecutedTasks();
+    program.apply(H, core::vec_id::write_access::dx, core::vec_id::write_access::force);
+    const auto second = program.nbExecutedTasks() - first;
+
+    EXPECT_LT(second, first); // addForce (the linearization) is not called again
+}
+
+/*************************************************************************************
+ * Differentiation
+ *************************************************************************************/
+
+TEST_F(ExpressionBasics, DerivativeWithRespectToTheRate)
+{
+    expr::Context ctx(mappingGraph);
+    const auto x = ctx.point();
+    const auto v = ctx.tangent();
+    const auto f = ctx.cotangent("f");
+    const auto g = expr::grad(ctx.potential(x, v), x);  // a (x - p) + d v
+    const auto B = expr::grad(g, v);                     // d I
+
+    expr::Program program(ctx);
+    program.assign(f, g);
+    for (int i = 0; i < 2; ++i)
+        EXPECT_NEAR(force(i), a * (x0[i] - p) + d * v0[i], 1e-12);
+
+    program.assign(f, B(v));                             // operators apply to symbolic fields
+    for (int i = 0; i < 2; ++i)
+        EXPECT_NEAR(force(i), d * v0[i], 1e-12);
+}
+
+TEST_F(ExpressionBasics, LinearCombinationOfOperators)
+{
+    expr::Context ctx(mappingGraph);
+    const auto x = ctx.point();
+    const auto v = ctx.tangent();
+    const auto f = ctx.cotangent("f");
+    const auto H = expr::grad(expr::grad(ctx.potential(x), x), x); // a I
+    const auto M = ctx.metric(x);                                  // m I
+
+    expr::Program program(ctx);
+    program.assign(f, (2 * H + 3 * M)(v));
+    for (int i = 0; i < 2; ++i)
+        EXPECT_NEAR(force(i), (2 * a + 3 * m) * v0[i], 1e-12);
+}
+
+TEST_F(ExpressionBasics, TheMetric)
+{
+    expr::Context ctx(mappingGraph);
+    const auto x = ctx.point();
+    const auto v = ctx.tangent();
+    const auto f = ctx.cotangent("f");
+    const auto M = ctx.metric(x);
+
+    expr::Program program(ctx);
+    program.assign(f, M(v));                             // momentum M v
+    for (int i = 0; i < 2; ++i)
+        EXPECT_NEAR(force(i), m * v0[i], 1e-12);
+}
+
+TEST_F(ExpressionBasics, ChainRuleThroughASubstitution)
+{
+    // E(x(v)) with x(v) = x0 + h v:  dE/dv = h g(x(v))
+    constexpr SReal h = 0.1;
+    expr::Context ctx(mappingGraph);
+    const auto x = ctx.point();
+    const auto v = ctx.tangent();
+    const auto f = ctx.cotangent("f");
+    const auto start = ctx.newPoint("start");
+
+    const auto xOfV = expr::retract(start, h * v);
+    const auto Ev = expr::substitute(ctx.potential(x), x, xOfV);   // a function of v only
+    const auto dEdv = expr::grad(Ev, v);
+
+    expr::Program program(ctx);
+    program.assign(start, x);
+    program.assign(f, dEdv);
+    for (int i = 0; i < 2; ++i)
+        EXPECT_NEAR(force(i), h * a * (x0[i] + h * v0[i] - p), 1e-12);
+}
+
+TEST_F(ExpressionBasics, ForwardAndReverseModesAgree)
+{
+    expr::Context ctx(mappingGraph);
+    const auto x = ctx.point();
+    const auto v = ctx.tangent();
+    const auto g = expr::grad(ctx.potential(x), x);
+
+    // jvp: (dg/dx) v (forward sweep) ; vjp: v^T (dg/dx) (reverse sweep). Equal: H is symmetric.
+    const auto forward = expr::jvp(g, x, v);
+    const auto reverse = expr::vjp(g, x, v);
+    const auto transposed = expr::transpose(expr::grad(g, x))(v);
+
+    expr::Program program(ctx);
+    EXPECT_NEAR(program.squaredNorm(forward - reverse), 0, 1e-24);
+    EXPECT_NEAR(program.squaredNorm(forward - transposed), 0, 1e-24);
+    EXPECT_NEAR(program.squaredNorm(forward), a * a * (v0[0] * v0[0] + v0[1] * v0[1]), 1e-12);
+}
+
+TEST_F(ExpressionBasics, AMissingRuleThrowsUnlessNeglected)
+{
+    expr::Context ctx(mappingGraph);
+    const auto x = ctx.point();
+    const auto v = ctx.tangent();
+    const auto H = expr::grad(expr::grad(ctx.potential(x), x), x);
+
+    // d(H v)/dx is a third derivative: the components do not provide it
+    EXPECT_THROW(expr::grad(H(v), x), expr::MissingRuleError);
+
+    // the caller can accept to neglect it, and gets the list of what was dropped
+    sofa::type::vector<std::string> neglected;
+    const auto T = expr::grad(H(v), x, { expr::MissingRulePolicy::Neglect, &neglected });
+    EXPECT_TRUE(T.isZero());
+    EXPECT_FALSE(neglected.empty());
+}
+
+/*************************************************************************************
+ * Projection
+ *************************************************************************************/
+
+TEST_F(ExpressionBasics, ProjectionRemovesTheFixedDirections)
+{
+    addProjection();
+    expr::Context ctx(mappingGraph);
+    const auto x = ctx.point();
+    const auto f = ctx.cotangent("f");
+    const auto g = expr::grad(ctx.potential(x), x);
+
+    expr::Program program(ctx);
+    program.assign(f, ctx.project(g));
+    EXPECT_NEAR(force(0), 0, 1e-12);                     // fixed dof
+    EXPECT_NEAR(force(1), a * (x0[1] - p), 1e-12);
+}
+
+/*************************************************************************************
+ * Inspection
+ *************************************************************************************/
+
+TEST_F(ExpressionBasics, ExpressionsCanBePrinted)
+{
+    expr::Context ctx(mappingGraph);
+    const auto x = ctx.point();
+    const auto g = expr::grad(ctx.potential(x), x);
+    const auto H = expr::grad(g, x);
+
+    EXPECT_NE(g.toString().find("Gradient"), std::string::npos);                     // the DAG
+    EXPECT_NE(expr::Program::describe(H).find("addDForce"), std::string::npos);       // the SOFA calls
+    std::cout << "g =\n" << g.toString() << "tasks of H:\n" << expr::Program::describe(H);
+}
+
+}  // namespace
+
+}  // namespace sofa
