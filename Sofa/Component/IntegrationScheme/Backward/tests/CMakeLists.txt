@@ -4,6 +4,7 @@ project(Sofa.Component.IntegrationScheme.Backward_test)
 
 set(SOURCE_FILES
     NewtonBackwardEulerIntegrationScheme_test.cpp
+    IncrementalPotentialIntegrationScheme_test.cpp
     BDFIntegrationScheme_test.cpp
     EulerImplicitIntegrationSchemeDynamic_test.cpp
     EulerImplicitIntegrationSchemeStatic_test.cpp

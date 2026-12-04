@@ -332,6 +332,8 @@ Variables are identified by their name within a `Context`: two calls with the sa
 | `op(t)` | `Field` | applies an operator to a field |
 | `a + b`, `a - b`, `-a`, `s * a` | same type | linear combinations of scalars, fields and operators |
 | `expr::retract(x, t)` | `Field` (point) | x ⊕ t: a point moved along a tangent |
+| `expr::dot(c, t)` | `Scalar` | ⟨c, t⟩: a cotangent applied to a tangent, e.g. a work (force × displacement) or a power (force × velocity). The order of the arguments does not matter; two tangents or two cotangents cannot be paired (that would need a metric) |
+| `expr::squaredNorm(u)` | `Scalar` | Euclidean squared norm of a tangent or a cotangent, e.g. for a convergence test; it has no derivative (it depends on the coordinates): use `dot` in a scalar to differentiate |
 | `expr::substitute(e, var, value)` | same type | `e` where `var` is replaced by `value` |
 | `ctx.project(f)` | `Field` | projection onto the admissible directions (projective constraints) |
 | `expr::jvp`, `expr::vjp`, `expr::transpose` | | forward product, reverse product, transposed operator |
@@ -583,6 +585,49 @@ The forces are computed once (2., 3.), for `f` and for `b`; these calls also lin
 
 The same code works with `CGLinearSolver` (matrix-free) and `SparseLDLSolver` (assembled). See `examples/Component/IntegrationScheme/Backward/NewtonBackwardEulerIntegrationScheme.scn`. With one Newton iteration, it matches the analytic linearly implicit Euler solution (`NewtonBackwardEulerIntegrationScheme_test`).
 
+### 7.1 The same step as a minimization: `IncrementalPotentialIntegrationScheme`
+
+Newton's method finds a zero of `R`, but nothing tells it whether a step is good: with large time steps and soft materials, a full step can overshoot, invert elements, and the simulation is lost. Backward Euler has a better formulation: the new velocity **minimizes an incremental potential**
+
+Φ(v) = ½ ⟨M (v − v₀), v − v₀⟩ + E(x₀ ⊕ h v)
+
+whose gradient is `h R(v)`. Each Newton step can then be checked: Φ must decrease. If it does not, the step is halved (a **line search**). A step leading to an inverted element is rejected too, since the energy of an inverted element is not a number.
+
+With `dot`, the scheme writes Φ, and the library derives everything else:
+
+```cpp
+const auto E = ctx.potential(x);
+const auto M = ctx.metric(x);
+phi = 0.5 * expr::dot(M(v - v0), v - v0) + E;                     // + Rayleigh damping terms
+const auto G = expr::grad(expr::substitute(phi, x, xOfV), v, neglect);  // gradient: h R
+A     = expr::substitute(expr::grad(G, v, neglect), xOfV, x);     // Hessian: symmetric
+rhs   = ctx.project(-expr::substitute(G, xOfV, x));
+slope = -1 * expr::dot(b, dv);                                    // derivative of phi along dv
+```
+
+With `printLog` (a Neo-Hookean beam, h = 0.04):
+
+```
+Phi = FEMMass1(x) + HyperelasticityFEMForceField1(x) + 0.5*<M_FEMMass1(x) t1, t1>
+  where
+    t1 = v - v0
+grad Phi = M_FEMMass1(p1) (v - v0) + 0.04*(grad HyperelasticityFEMForceField1(p1) + grad FEMMass1(p1))
+  where
+    p1 = x0 (+) 0.04*v
+hess Phi(dv) = M_FEMMass1(x) dv + 0.0016*(hess HyperelasticityFEMForceField1(x) dv + hess FEMMass1(x) dv)
+```
+
+An iteration:
+
+1. one run computes the forces, the right-hand side `b = -P grad Phi`, the value of Φ, and the linearization of the Hessian;
+2. the linear solver solves `A dv = b`;
+3. if `dv` does not decrease Φ (`slope ≥ 0`: the Hessian is not positive definite, e.g. a soft material in compression), the system is solved again with `A + μ M`, μ = 0.1, 1, 10...: as μ grows, `dv` goes from the Newton direction to a gradient descent, which always decreases Φ;
+4. the line search tries `v = v_start + α dv` for α = 1, ½, ¼... until Φ decreases enough (Armijo condition: by at least 10⁻⁴ of the decrease predicted by the slope). Each trial is a plan compiled once.
+
+Requirement: every force field must compute its potential energy (`getPotentialEnergy`). Several SOFA force fields return 0; `HyperelasticityFEMForceField` and the masses (for gravity) compute it.
+
+See `examples/Component/IntegrationScheme/Backward/IncrementalPotentialIntegrationScheme.scn`: three soft beams with a large time step. Newton with full steps is lost after a few steps, while the incremental potential converges to the same rest position as the reference scheme.
+
 ---
 
 ## 8. How it is implemented
@@ -595,7 +640,7 @@ An expression is a DAG of immutable `Node`s, owned by a `Graph`. Each node has:
 
 - an `Op` (operation):
   - leaves: `Variable`, `Zero`, `Constant`;
-  - structural: `Join`, `Sum`, `Scale`, `Retract`, `Project`, `SquaredNorm`;
+  - structural: `Join`, `Sum`, `Scale`, `Retract`, `Project`, `SquaredNorm`, `Dot`;
   - component calls: `Map`, `Pushforward`, `Pullback`, `PullbackDerivative`, `Value`, `Gradient`, `GradientDerivative`, `MetricProduct`;
 - a `Space`: `Scalar`, `Point`, `Tangent` or `Cotangent`;
 - the states it lives on;
@@ -646,7 +691,8 @@ All the calculus is in one rule table (`jvpRule`, `vjpRule`). Each operation lis
 | `Map(x)` | Pushforward(x, dx) | x ← Pullback(x, ct) |
 | `Pushforward(x, t)` | Pushforward(x, dt); wrt x: none | t ← Pullback(x, ct) |
 | `Pullback(x, c)` | Pullback(x, dc) + PullbackDerivative(x, c, dx) | c ← Pushforward(x, ct); x ← PullbackDerivative(x, c, ct) |
-| `Value(y, r)` | none | y ← s · Gradient(y, r) |
+| `Value(y, r)` | ⟨Gradient(y, r), dy⟩ | y ← s · Gradient(y, r) |
+| `Dot(c, t)` | ⟨dc, t⟩ + ⟨c, dt⟩ | c ← s · t, t ← s · c |
 | `Gradient(y, r)` | GD⟨1,0⟩(dy) + GD⟨0,1⟩(dr) | y ← GD⟨1,0⟩(ct), r ← GD⟨0,1⟩(ct) |
 | `GradientDerivative⟨a,b⟩(t)` | GD⟨a,b⟩(dt); wrt y, r: none (third order) | t ← GD⟨a,b⟩(ct) |
 | `MetricProduct(y, t)` | MP(y, dt); wrt y: none | t ← MP(y, ct) |
@@ -776,18 +822,21 @@ Coefficients are accumulated per component and per kind. Each kind must have a s
 | DAG | directed acyclic graph: the structure of an expression |
 | damping | B = −∂g/∂r, the derivative of the forces with respect to velocities |
 | expression | a description of a computation (`Scalar`, `Field`, `LinOp`), evaluated only on demand |
+| dot product | ⟨c, t⟩, a cotangent applied to a tangent: a number, e.g. a work |
 | field | a point, tangent or cotangent of the scene, with a value on each state concerned |
 | forward mode (JVP) | differentiation that pushes a tangent from the inputs to the output: J t |
 | geometric stiffness | derivative of Jᵀ f with respect to x for a nonlinear mapping |
 | gradient | g = ∂E/∂x; the negated force (generalized to forces without energy) |
 | Hessian | H = ∂g/∂x; the negated stiffness |
 | hash-consing | building identical nodes only once, so they are shared |
+| incremental potential | a scalar whose minimum is the solution of a time step, e.g. Φ(v) for backward Euler |
 | instruction | one call of a component method or one vector operation, in a plan |
 | IR | intermediate representation: the internal DAG of nodes |
 | Jacobian | J = ∂y/∂x for a mapping y = phi(x) |
 | lazy evaluation | computing a value only when a statement needs it |
 | linear operator (`LinOp`) | maps a tangent t to A t; may be assembled or matrix-free |
 | linearization | data a component computes in one call and reuses in its derivative calls; also the point at which derivatives are taken |
+| line search | reducing a Newton step until a merit function (here Φ) decreases enough |
 | lowering | translation of an IR operation into calls of SOFA components |
 | mapped state | a state computed from other states by a mapping |
 | mapping | a component computing child positions from parent positions: y = phi(x) |

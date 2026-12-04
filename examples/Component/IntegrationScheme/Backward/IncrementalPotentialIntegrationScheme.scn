@@ -1,0 +1,72 @@
+<?xml version="1.0"?>
+<!--
+    IncrementalPotentialIntegrationScheme: backward Euler as the minimization of an incremental
+    potential, Phi(v) = 1/2 |v - v0|_M^2 + E(x0 + h v). The scheme only states Phi: its gradient and
+    its Hessian are derived by the expression library. Each Newton step is followed by a line search
+    on Phi, so that a step never increases the energy, and never inverts an element (the energy of
+    an inverted Neo-Hookean element is not a number, and the step is reduced).
+
+    Three identical soft Neo-Hookean cantilever beams under gravity, with a large time step:
+    - yellow: EulerImplicitIntegrationScheme (reference): one linearized step per time step
+    - red:    NewtonBackwardEulerIntegrationScheme, 5 Newton iterations taking the full step: the
+              iterations overshoot, elements invert, and the beam is lost after a few time steps
+    - green:  IncrementalPotentialIntegrationScheme, 5 Newton iterations with a line search: it
+              converges to the solution of backward Euler, and comes to rest at the same position as
+              the reference
+
+    The line search needs the potential energy of every force field: here, the Neo-Hookean
+    material and the gravity in FEMMass. With printLog, the scheme prints Phi, its gradient and its
+    Hessian, then Phi, the gradient and the step at each Newton iteration.
+-->
+<Node name="root" gravity="0 -9.81 0" dt="0.04">
+    <RequiredPlugin pluginName="Sofa.Component.Constraint.Projective"/> <!-- Needed to use components [FixedProjectiveConstraint] -->
+    <RequiredPlugin pluginName="Sofa.Component.Engine.Select"/> <!-- Needed to use components [BoxROI] -->
+    <RequiredPlugin pluginName="Sofa.Component.IntegrationScheme.Backward"/> <!-- Needed to use components [EulerImplicitIntegrationScheme IncrementalPotentialIntegrationScheme NewtonBackwardEulerIntegrationScheme] -->
+    <RequiredPlugin pluginName="Sofa.Component.LinearSolver.Direct"/> <!-- Needed to use components [SparseLDLSolver] -->
+    <RequiredPlugin pluginName="Sofa.Component.Mass"/> <!-- Needed to use components [FEMMass NodalMassDensity] -->
+    <RequiredPlugin pluginName="Sofa.Component.SolidMechanics.FEM.HyperElastic"/> <!-- Needed to use components [HyperelasticityFEMForceField NeoHookeanMaterial] -->
+    <RequiredPlugin pluginName="Sofa.Component.StateContainer"/> <!-- Needed to use components [MechanicalObject] -->
+    <RequiredPlugin pluginName="Sofa.Component.Topology.Container.Grid"/> <!-- Needed to use components [RegularGridTopology] -->
+    <RequiredPlugin pluginName="Sofa.Component.Visual"/> <!-- Needed to use components [VisualStyle] -->
+    <DefaultAnimationLoop/>
+    <VisualStyle displayFlags="showBehaviorModels showForceFields"/>
+
+    <Node name="Reference_EulerImplicit">
+        <EulerImplicitIntegrationScheme rayleighStiffness="0" rayleighMass="0"/>
+        <SparseLDLSolver template="CompressedRowSparseMatrixMat3x3"/>
+        <RegularGridTopology name="grid" min="-0.01 -0.01 0" max="0.01 0.01 0.2" n="3 3 11"/>
+        <MechanicalObject template="Vec3" name="state" showObject="true" showObjectScale="5" showColor="1 1 0 1"/>
+        <NodalMassDensity property="1000"/>
+        <FEMMass template="Vec3,Hexahedron"/>
+        <BoxROI name="fixed" box="-0.011 -0.011 -0.0001  0.011 0.011 0.0001"/>
+        <FixedProjectiveConstraint indices="@fixed.indices"/>
+        <NeoHookeanMaterial youngModulus="1e5" poissonRatio="0.4"/>
+        <HyperelasticityFEMForceField template="Vec3,Hexahedron" topology="@grid"/>
+    </Node>
+
+    <Node name="Newton_FullSteps">
+        <NewtonBackwardEulerIntegrationScheme maxNbIterationsNewton="5" residualThreshold="1e-14"/>
+        <SparseLDLSolver template="CompressedRowSparseMatrixMat3x3"/>
+        <RegularGridTopology name="grid" min="0.09 -0.01 0" max="0.11 0.01 0.2" n="3 3 11"/>
+        <MechanicalObject template="Vec3" name="state" showObject="true" showObjectScale="5" showColor="1 0 0 1"/>
+        <NodalMassDensity property="1000"/>
+        <FEMMass template="Vec3,Hexahedron"/>
+        <BoxROI name="fixed" box="0.089 -0.011 -0.0001  0.111 0.011 0.0001"/>
+        <FixedProjectiveConstraint indices="@fixed.indices"/>
+        <NeoHookeanMaterial youngModulus="1e5" poissonRatio="0.4"/>
+        <HyperelasticityFEMForceField template="Vec3,Hexahedron" topology="@grid"/>
+    </Node>
+
+    <Node name="IncrementalPotential_LineSearch">
+        <IncrementalPotentialIntegrationScheme maxNbIterationsNewton="5" residualThreshold="1e-14"/>
+        <SparseLDLSolver template="CompressedRowSparseMatrixMat3x3"/>
+        <RegularGridTopology name="grid" min="0.19 -0.01 0" max="0.21 0.01 0.2" n="3 3 11"/>
+        <MechanicalObject template="Vec3" name="state" showObject="true" showObjectScale="5" showColor="0 1 0 1"/>
+        <NodalMassDensity property="1000"/>
+        <FEMMass template="Vec3,Hexahedron"/>
+        <BoxROI name="fixed" box="0.189 -0.011 -0.0001  0.211 0.011 0.0001"/>
+        <FixedProjectiveConstraint indices="@fixed.indices"/>
+        <NeoHookeanMaterial youngModulus="1e5" poissonRatio="0.4"/>
+        <HyperelasticityFEMForceField template="Vec3,Hexahedron" topology="@grid"/>
+    </Node>
+</Node>
