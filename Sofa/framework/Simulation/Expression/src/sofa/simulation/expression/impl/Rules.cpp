@@ -19,7 +19,7 @@
 *                                                                             *
 * Contact information: contact@sofa-framework.org                             *
 ******************************************************************************/
-#include <sofa/simulation/expression/Rules.h>
+#include <sofa/simulation/expression/impl/Rules.h>
 
 namespace sofa::simulation::expression
 {

@@ -53,7 +53,7 @@ namespace sofa::simulation::expression
  * is accepted). The point and rate at which A is linearized must be variables of the scene,
  * since the components assemble at their current state.
  */
-class SOFA_SIMULATION_CORE_API LinearSystem
+class SOFA_SIMULATION_EXPRESSION_API LinearSystem
 {
 public:
     LinearSystem(Program& program, LinOp op, core::behavior::LinearSolver* solver);

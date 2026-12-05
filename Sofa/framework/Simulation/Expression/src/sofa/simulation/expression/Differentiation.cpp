@@ -20,6 +20,7 @@
 * Contact information: contact@sofa-framework.org                             *
 ******************************************************************************/
 #include <sofa/simulation/expression/Differentiation.h>
+#include <sofa/simulation/expression/impl/Rules.h>
 
 #include <stdexcept>
 #include <unordered_map>

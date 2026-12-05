@@ -21,7 +21,7 @@
 ******************************************************************************/
 #pragma once
 
-#include <sofa/simulation/expression/Expression.h>
+#include <sofa/simulation/expression/Differentiation.h>
 
 #include <stdexcept>
 
@@ -55,29 +55,8 @@
 namespace sofa::simulation::expression
 {
 
-/// What to do when a derivative requires a rule that does not exist.
-enum class MissingRulePolicy
-{
-    Throw,   ///< throw MissingRuleError (default: never silently wrong)
-    Neglect  ///< treat the term as zero, and report it in DiffOptions::neglectedTerms
-};
-
-struct SOFA_SIMULATION_CORE_API DiffOptions
-{
-    MissingRulePolicy missingRulePolicy { MissingRulePolicy::Throw };
-
-    /// If not null, receives a description of every neglected term.
-    sofa::type::vector<std::string>* neglectedTerms { nullptr };
-};
-
-class SOFA_SIMULATION_CORE_API MissingRuleError : public std::runtime_error
-{
-public:
-    using std::runtime_error::runtime_error;
-};
-
 /// Tangent space associated to the space of a value: Point -> Tangent, otherwise unchanged.
-SOFA_SIMULATION_CORE_API Space tangentSpaceOf(Space space);
+SOFA_SIMULATION_EXPRESSION_API Space tangentSpaceOf(Space space);
 
 /**
  * @brief Forward-mode rule.
@@ -85,12 +64,12 @@ SOFA_SIMULATION_CORE_API Space tangentSpaceOf(Space space);
  *                the differentiation variable)
  * @return tangent of the output of @p node, nullptr meaning zero
  */
-SOFA_SIMULATION_CORE_API NodePtr jvpRule(Graph& graph, const Node& node,
+SOFA_SIMULATION_EXPRESSION_API NodePtr jvpRule(Graph& graph, const Node& node,
                                          const sofa::type::vector<NodePtr>& dInputs,
                                          const DiffOptions& options);
 
 /// Contribution of a reverse-mode rule to the cotangent of one input.
-struct SOFA_SIMULATION_CORE_API VjpContribution
+struct SOFA_SIMULATION_EXPRESSION_API VjpContribution
 {
     NodePtr value;                 ///< nullptr: zero contribution
     const char* missing { nullptr }; ///< not null: no rule exists for this input (reason)
@@ -101,11 +80,11 @@ struct SOFA_SIMULATION_CORE_API VjpContribution
  * @param dOutput cotangent of the output of @p node
  * @return one contribution per input of @p node
  */
-SOFA_SIMULATION_CORE_API sofa::type::vector<VjpContribution> vjpRule(Graph& graph, const Node& node,
+SOFA_SIMULATION_EXPRESSION_API sofa::type::vector<VjpContribution> vjpRule(Graph& graph, const Node& node,
                                                                      const NodePtr& dOutput);
 
 /// Applies the policy of @p options to a missing rule. Throws with MissingRulePolicy::Throw.
-SOFA_SIMULATION_CORE_API void handleMissingRule(const Node& node, const std::string& reason,
+SOFA_SIMULATION_EXPRESSION_API void handleMissingRule(const Node& node, const std::string& reason,
                                                 const DiffOptions& options);
 
 }  // namespace sofa::simulation::expression

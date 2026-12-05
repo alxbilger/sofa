@@ -592,7 +592,7 @@ TEST_F(ExpressionBasics, TwoWaysToPrintAnExpression)
     // 2. plan: how it is computed, i.e. the operations which are executed. Both forces are
     //    added directly into f, since f = -g is the sum of the forces.
     expr::Program program(ctx);
-    EXPECT_EQ(program.plan({ expr::assign(f, -g) }).toString(),
+    EXPECT_EQ(expr::toString(program.plan({ expr::assign(f, -g) })),
         "f <- -(grad mass(x) + grad psi(x))\n"
         "    1. resetVec(zero_x)\n"
         "    2. resetVec(f)\n"
@@ -610,7 +610,7 @@ TEST_F(ExpressionBasics, TasksAddingIntoTheSameVector)
     const auto f = ctx.cotangent("f");
     const auto g = expr::grad(ctx.potential(x), x);
     expr::Program program(ctx);
-    EXPECT_EQ(program.plan({ expr::assign(f, -g) }).tasksToString(),
+    EXPECT_EQ(expr::tasksToString(program.plan({ expr::assign(f, -g) })),
         "f <- -(grad mass(x) + grad psi(x))\n"
         "    1. resetVec(zero_x)\n"
         "    2. resetVec(f)\n"
@@ -630,7 +630,7 @@ TEST_F(ExpressionBasics, TasksOfVariablesSharingAVector)
     const auto v0 = ctx.newTangent("v0");
     const auto w = ctx.newTangent("w");
     expr::Program program(ctx);
-    EXPECT_EQ(program.plan({ expr::assign(v0, velocity), expr::assign(v, 2 * w) }).tasksToString(),
+    EXPECT_EQ(expr::tasksToString(program.plan({ expr::assign(v0, velocity), expr::assign(v, 2 * w) })),
         "v0 <- velocity\n"
         "v <- 2*w\n"
         "    1. vOp(v0 = velocity)\n"

@@ -22,8 +22,8 @@
 #pragma once
 
 #include <sofa/simulation/expression/Context.h>
-#include <sofa/simulation/expression/Compiler.h>
-#include <sofa/simulation/expression/Plan.h>
+#include <sofa/simulation/expression/impl/Compiler.h>
+#include <sofa/simulation/expression/impl/Plan.h>
 #include <sofa/core/MechanicalParams.h>
 
 #include <map>
@@ -39,7 +39,7 @@ class LinearSystem;
 /**
  * @brief Runs statements on the vectors of the scene.
  *
- * Statements are compiled into a Plan the first time they are run (see Compiler.h). The plan
+ * Statements are compiled into a Plan the first time they are run (see impl/Compiler.h). The plan
  * and its vectors are kept: running the same statements again, e.g. at the next time step,
  * compiles and allocates nothing. Within one run, each value is computed once; between runs,
  * nothing is cached, except the linearization of operators (see linearize()).
@@ -50,7 +50,7 @@ class LinearSystem;
  * - the temporary vectors are shared by all the plans of the program: on each state, a plan
  *   uses the first ones, and only during the life of each value.
  */
-class SOFA_SIMULATION_CORE_API Program
+class SOFA_SIMULATION_EXPRESSION_API Program
 {
 public:
     explicit Program(const Context& context);

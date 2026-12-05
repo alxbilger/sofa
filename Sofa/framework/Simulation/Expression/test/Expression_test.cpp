@@ -278,7 +278,7 @@ TEST_F(ExpressionTest, PlanThroughAMapping)
     expr::Program program(ctx);
     // the three terms of H v add their value directly into f. psi1 is linearized by addForce
     // (12.) before addDForce (16.), although only the derivative of its gradient is used.
-    EXPECT_EQ(program.plan({ expr::assign(f, H(v)) }).toString(),
+    EXPECT_EQ(expr::toString(program.plan({ expr::assign(f, H(v)) })),
         "f <- J_phi(x)^T hess psi2(y) v_y + dJ_phi(x)^T[grad psi2(y)] v + hess psi1(x) v\n"
         "  where\n"
         "    y   = phi(x)\n"
@@ -320,7 +320,7 @@ TEST_F(ExpressionTest, TasksThroughAMapping)
 
     expr::Program program(ctx);
     const auto& plan = program.plan({ expr::assign(f, H(v)) });
-    EXPECT_EQ(plan.tasksToString(),
+    EXPECT_EQ(expr::tasksToString(plan),
         "f <- J_phi(x)^T hess psi2(y) v_y + dJ_phi(x)^T[grad psi2(y)] v + hess psi1(x) v\n"
         "  where\n"
         "    y   = phi(x)\n"
@@ -349,7 +349,7 @@ TEST_F(ExpressionTest, TasksThroughAMapping)
         "    stage 5: 14\n"
         "    stage 6: 15\n"
         "    stage 7: 16\n");
-    EXPECT_EQ(plan.toDot(),
+    EXPECT_EQ(expr::toDot(plan),
         "digraph plan {\n"
         "  node [shape=box, fontname=\"monospace\"];\n"
         "  t1 [label=\"1. phi.apply(out: y, in: x)\", style=bold];\n"

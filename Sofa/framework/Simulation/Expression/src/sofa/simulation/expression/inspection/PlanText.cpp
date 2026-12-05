@@ -19,8 +19,8 @@
 *                                                                             *
 * Contact information: contact@sofa-framework.org                             *
 ******************************************************************************/
-#include <sofa/simulation/expression/Plan.h>
-#include <sofa/simulation/expression/Formula.h>
+#include <sofa/simulation/expression/inspection/PlanText.h>
+#include <sofa/simulation/expression/inspection/Formula.h>
 
 #include <sofa/core/BaseMapping.h>
 #include <sofa/core/behavior/BaseForceField.h>
@@ -32,66 +32,9 @@
 #include <iomanip>
 #include <map>
 #include <sstream>
-#include <stdexcept>
 
 namespace sofa::simulation::expression
 {
-
-Statement assign(const Field& variable, const Field& value)
-{
-    if (variable.node()->op != Op::Variable)
-    {
-        throw std::invalid_argument("expression: only a variable can be assigned, not " + variable.node()->label());
-    }
-    if (variable.space() != value.space())
-    {
-        throw std::invalid_argument("expression: '" + variable.node()->name + "' is assigned a value of another space");
-    }
-    return { Statement::Kind::Assign, variable.node(), value.node() };
-}
-
-Statement evaluate(const Scalar& s)
-{
-    return { Statement::Kind::Evaluate, nullptr, s.node() };
-}
-
-Statement linearize(const LinOp& op)
-{
-    if (op.isZero()) throw std::invalid_argument("expression: linearization of the zero operator");
-    return { Statement::Kind::Linearize, op.seed(), op.output() };
-}
-
-bool Instruction::isComponentCall() const
-{
-    switch (kind)
-    {
-        case Kind::Clear: case Kind::VOp: case Kind::Written:
-        case Kind::SquaredNorm: case Kind::Dot: case Kind::SetScalar: case Kind::AddScalar:
-            return false;
-        default:
-            return true;
-    }
-}
-
-sofa::type::vector<int> Instruction::vectors() const
-{
-    switch (kind)
-    {
-        case Kind::SetScalar: case Kind::AddScalar:
-            return {};
-        case Kind::Energy: case Kind::SquaredNorm:
-            return { a };
-        case Kind::Dot:
-            return { a, b };
-        default:
-        {
-            sofa::type::vector<int> result;
-            for (const int v : { out, a, b, c })
-                if (v >= 0) result.push_back(v);
-            return result;
-        }
-    }
-}
 
 namespace
 {
@@ -162,18 +105,18 @@ std::string textOf(const Plan& plan, const Instruction& i)
 
 }  // namespace
 
-std::string Plan::toString() const
+std::string toString(const Plan& plan)
 {
     std::ostringstream oss;
-    for (const auto& d : descriptions) oss << d;
+    for (const auto& d : plan.descriptions) oss << d;
 
     // the instructions (the bookkeeping of the variables is not printed)
     std::size_t number = 0, calls = 0;
     sofa::type::vector<int> used;
-    for (const auto& i : instructions)
+    for (const auto& i : plan.instructions)
     {
         if (i.kind == Instruction::Kind::Written) continue;
-        oss << std::setw(5) << ++number << ". " << textOf(*this, i) << "\n";
+        oss << std::setw(5) << ++number << ". " << textOf(plan, i) << "\n";
         if (i.isComponentCall()) ++calls;
         for (const int v : i.vectors())
         {
@@ -184,27 +127,27 @@ std::string Plan::toString() const
     // the vectors which are not variables
     for (std::size_t k = 0; k < used.size(); ++k)
     {
-        const auto& vector = vectors[used[k]];
+        const auto& vector = plan.vectors[used[k]];
         if (vector.kind == Vector::Kind::Join)
         {
             for (const int piece : vector.pieces)
                 if (std::find(used.begin(), used.end(), piece) == used.end()) used.push_back(piece);
         }
     }
-    std::erase_if(used, [&](int v) { return vectors[v].kind == Vector::Kind::Variable; });
+    std::erase_if(used, [&](int v) { return plan.vectors[v].kind == Vector::Kind::Variable; });
     std::size_t width = 0;
-    for (const int v : used) width = std::max(width, vectors[v].name.size());
+    for (const int v : used) width = std::max(width, plan.vectors[v].name.size());
     if (!used.empty()) oss << "  where\n";
     for (const int v : used)
     {
-        const auto& vector = vectors[v];
+        const auto& vector = plan.vectors[v];
         oss << "    " << vector.name << std::string(width - vector.name.size(), ' ') << " = " << vector.definition
             << (vector.kind == Vector::Kind::Imported ? "   (kept by the linearization)" : "") << "\n";
     }
 
     // the vectors allocated for this plan, per state
     std::map<std::string, int> perState;
-    for (const auto& vector : vectors)
+    for (const auto& vector : plan.vectors)
     {
         for (std::size_t k = 0; k < vector.states.size(); ++k)
         {
@@ -262,24 +205,24 @@ std::string listOf(const sofa::type::vector<int>& numbers)
 
 }  // namespace
 
-std::string Plan::tasksToString() const
+std::string tasksToString(const Plan& plan)
 {
-    const auto numbers = taskNumbers(*this);
-    const auto stages = stagesOf(*this);
+    const auto numbers = taskNumbers(plan);
+    const auto stages = stagesOf(plan);
 
     std::ostringstream oss;
-    for (const auto& d : descriptions) oss << d;
+    for (const auto& d : plan.descriptions) oss << d;
 
     // the tasks, and the tasks they wait for
     std::size_t width = 0;
-    for (const auto& i : instructions)
-        if (i.isTask()) width = std::max(width, textOf(*this, i).size());
-    for (std::size_t k = 0; k < instructions.size(); ++k)
+    for (const auto& i : plan.instructions)
+        if (i.isTask()) width = std::max(width, textOf(plan, i).size());
+    for (std::size_t k = 0; k < plan.instructions.size(); ++k)
     {
         if (!numbers[k]) continue;
-        const auto text = textOf(*this, instructions[k]);
+        const auto text = textOf(plan, plan.instructions[k]);
         sofa::type::vector<int> after;
-        for (const int p : dependencies[k]) after.push_back(numbers[p]);
+        for (const int p : plan.dependencies[k]) after.push_back(numbers[p]);
         std::sort(after.begin(), after.end());
         oss << std::setw(5) << numbers[k] << ". " << text;
         if (!after.empty()) oss << std::string(width - text.size(), ' ') << "   after " << listOf(after);
@@ -294,16 +237,16 @@ std::string Plan::tasksToString() const
     for (int stage = 1; stage <= nbStages; ++stage)
     {
         sofa::type::vector<int> tasks;
-        for (std::size_t k = 0; k < instructions.size(); ++k)
+        for (std::size_t k = 0; k < plan.instructions.size(); ++k)
             if (stages[k] == stage) tasks.push_back(numbers[k]);
         oss << "    stage " << stage << ": " << listOf(tasks) << "\n";
     }
     return oss.str();
 }
 
-std::string Plan::toDot() const
+std::string toDot(const Plan& plan)
 {
-    const auto numbers = taskNumbers(*this);
+    const auto numbers = taskNumbers(plan);
     const auto escaped = [](std::string text)
     {
         for (std::size_t p = text.find('"'); p != std::string::npos; p = text.find('"', p + 2)) text.insert(p, "\\");
@@ -312,14 +255,14 @@ std::string Plan::toDot() const
 
     std::ostringstream oss;
     oss << "digraph plan {\n  node [shape=box, fontname=\"monospace\"];\n";
-    for (std::size_t k = 0; k < instructions.size(); ++k)
+    for (std::size_t k = 0; k < plan.instructions.size(); ++k)
     {
         if (!numbers[k]) continue;
-        oss << "  t" << numbers[k] << " [label=\"" << numbers[k] << ". " << escaped(textOf(*this, instructions[k]))
-            << "\"" << (instructions[k].isComponentCall() ? ", style=bold" : "") << "];\n";
+        oss << "  t" << numbers[k] << " [label=\"" << numbers[k] << ". " << escaped(textOf(plan, plan.instructions[k]))
+            << "\"" << (plan.instructions[k].isComponentCall() ? ", style=bold" : "") << "];\n";
     }
-    for (std::size_t k = 0; k < instructions.size(); ++k)
-        for (const int p : dependencies[k]) oss << "  t" << numbers[p] << " -> t" << numbers[k] << ";\n";
+    for (std::size_t k = 0; k < plan.instructions.size(); ++k)
+        for (const int p : plan.dependencies[k]) oss << "  t" << numbers[p] << " -> t" << numbers[k] << ";\n";
     oss << "}\n";
     return oss.str();
 }

@@ -1,6 +1,15 @@
 # The expression library
 
-`sofa::simulation::expression`: module `Sofa.Simulation.Core`, header `<sofa/simulation/expression/Expressions.h>`.
+`sofa::simulation::expression`: module `Sofa.Simulation.Expression`, header `<sofa/simulation/expression/Expressions.h>`.
+
+To use it in a component, link to the module:
+
+```cmake
+sofa_find_package(Sofa.Simulation.Expression REQUIRED)
+target_link_libraries(${PROJECT_NAME} PUBLIC Sofa.Simulation.Expression)
+```
+
+and add `sofa_find_package(Sofa.Simulation.Expression QUIET REQUIRED)` to the `Config.cmake.in` file of the component. The integration schemes of `Sofa.Component.IntegrationScheme.Backward` are examples.
 
 This guide assumes no prior knowledge of the library, of automatic differentiation, or of the internals of SOFA solvers. Section 1 explains the problem and introduces every concept and word used afterwards. If you already know them, you can jump to [section 3](#3-the-four-objects-of-the-library).
 
@@ -413,8 +422,8 @@ There are three views of a computation, for three questions:
 | Call | Shows |
 |---|---|
 | `expr::formula(e, "name")` | **what** is computed, in mathematical notation |
-| `program.plan({ statements }).toString()` | **how** it is computed: the calls of components and the vector operations, in the order they are executed, with their arguments and factors |
-| `program.plan({ statements }).tasksToString()` | **in which order** it must be computed: for each operation, the operations it must wait for (section 6.3) |
+| `toString(program.plan({ statements }))` | **how** it is computed: the calls of components and the vector operations, in the order they are executed, with their arguments and factors |
+| `tasksToString(program.plan({ statements }))` | **in which order** it must be computed: for each operation, the operations it must wait for (section 6.3) |
 
 `program.nbComponentCalls()` counts the calls of component methods so far: use it, for example, to check that a value is computed only once.
 
@@ -458,7 +467,7 @@ Names of the components are their SOFA names (or their class names if they have 
 
 ### 6.2 `plan`: the operations executed
 
-The plan of `program.run({ expr::assign(f, H(v)) })`, as printed by `program.plan({ expr::assign(f, H(v)) }).toString()`:
+The plan of `program.run({ expr::assign(f, H(v)) })`, as printed by `expr::toString(program.plan({ expr::assign(f, H(v)) }))`:
 
 ```
 f <- J_phi(x)^T hess psi2(y) v_y + dJ_phi(x)^T[grad psi2(y)] v + hess psi1(x) v
@@ -526,12 +535,12 @@ Only the direct waits are printed: if B waits for A and C waits for B, C does no
 
 The **stages** summarize the result. Stage 1 holds the tasks that wait for nothing, stage 2 the tasks that only wait for stage 1, and so on. All the tasks of a stage could run at the same time. The number of stages is the length of the longest chain of tasks: with enough threads, it is the number of steps needed.
 
-The examples below use the scenes of the tests (`ExpressionBasics_test.cpp`, `Expression_test.cpp`). The printed text is what `tasksToString()` returns; the sentences translate it.
+The examples below use the scenes of the tests (`ExpressionBasics_test.cpp`, `Expression_test.cpp`). The printed text is what `tasksToString(plan)` returns; the sentences translate it.
 
 #### Example 1: two forces added into the same vector
 
 ```cpp
-program.plan({ expr::assign(f, -grad(ctx.potential(x), x)) }).tasksToString()
+expr::tasksToString(program.plan({ expr::assign(f, -grad(ctx.potential(x), x)) }))
 ```
 
 ```
@@ -560,7 +569,7 @@ Why does 4 wait for 3? Both add into `f`. The order of a sum does not matter mat
 `velocity` and `v` are two variables bound to the same vector of the scene (the velocity). `v0` and `w` are vectors owned by the program.
 
 ```cpp
-program.plan({ expr::assign(v0, velocity), expr::assign(v, 2 * w) }).tasksToString()
+expr::tasksToString(program.plan({ expr::assign(v0, velocity), expr::assign(v, 2 * w) }))
 ```
 
 ```
@@ -644,7 +653,7 @@ What it shows:
 - **The additions into `f` form a chain** (14, 15, 16), as in example 1.
 - **Stages.** With enough threads, the 16 tasks take 7 steps. Stage 1 alone holds 7 tasks. The stages are only an indication: a `resetVec` is much cheaper than an `addDForce`.
 
-To draw the graph: `plan.toDot()` returns it in the Graphviz format. The component calls are in bold. Render it with `dot -Tsvg plan.dot -o plan.svg`.
+To draw the graph: `toDot(plan)` returns it in the Graphviz format. The component calls are in bold. Render it with `dot -Tsvg plan.dot -o plan.svg`.
 
 The tasks are not run in parallel yet: the program still runs the instructions in the order of the plan. The dependencies show how much could be gained, and are the first step towards a parallel executor.
 
@@ -778,7 +787,7 @@ See `examples/Component/IntegrationScheme/Backward/IncrementalPotentialIntegrati
 
 This section is for those who want to modify the library. It uses some compiler vocabulary: an **IR** (intermediate representation) is the internal data structure describing a computation; a **lowering** translates an operation of the IR into concrete calls.
 
-### 8.1 The IR: a hash-consed DAG (`Expression.h`)
+### 8.1 The IR: a hash-consed DAG (`impl/Graph.h`)
 
 An expression is a DAG of immutable `Node`s, owned by a `Graph`. Each node has:
 
@@ -824,7 +833,7 @@ A linearization edge is never differentiated. The compiler makes sure the compon
 
 `metric(x)` builds Σ Jᵀ M J through pushforwards, `MetricProduct` nodes and pullbacks. It returns a `LinOp` whose input is a fresh variable.
 
-### 8.3 Differentiation (`Rules.h`, `Differentiation.cpp`)
+### 8.3 Differentiation (`impl/Rules.h`, `Differentiation.cpp`)
 
 All the calculus is in one rule table (`jvpRule`, `vjpRule`). Each operation lists its forward rule (JVP) and its reverse rule (VJP), in terms of other operations of the IR. Notation: `dx` is the change of input x in forward mode; `ct` is the cotangent coming from the output in reverse mode; `GD⟨a,b⟩` is `GradientDerivative` with factor a on `hess` and b on `d_r grad`.
 
@@ -860,11 +869,11 @@ A `LinOp` is a pair (seed, output): `op(t) = output with seed replaced by t`. Th
 - **Linear combinations** (`a*A + b*B`) first give both operators the same seed by substitution, then sum the outputs.
 - **`transpose`** runs a reverse sweep on the output with respect to the seed.
 
-### 8.5 Compiling and running statements (`Plan.h`, `Compiler.cpp`, `Program.cpp`)
+### 8.5 Compiling and running statements (`impl/Plan.h`, `impl/Compiler.cpp`, `Program.cpp`)
 
 The work is split in two:
 
-- the **compiler** (`compile` in `Compiler.cpp`) turns statements into a `Plan`: a flat list of `Instruction`s and the `Vector`s they use. It knows nothing about memory: vectors are numbers, and slots on each state;
+- the **compiler** (`compile` in `impl/Compiler.cpp`) turns statements into a `Plan`: a flat list of `Instruction`s and the `Vector`s they use. It knows nothing about memory: vectors are numbers, and slots on each state;
 - the **executor** (`Program::execute`) runs one instruction: it is a single `switch`, and the only code of the library calling SOFA.
 
 **Instructions.** Each instruction is one call of a component method or one vector operation:
@@ -892,7 +901,7 @@ The work is split in two:
 2. **Fusion.** Most component calls *add* to their output. A linear combination `a t1 + b t2 + ...` is computed by calling the components of its terms directly into one vector, with the coefficients as factors (`kFactor`, `factor`). A term or a sum used only once, by a sum, a scale or a projection, has no vector of its own (it is *absorbed*). `addForce` adds −g: the gradients are added first, and the vector is negated once.
 3. **Linearizations.** Every call has the linearizations it needs (`Instruction::needs`) and the one it prepares (`Instruction::prepares`). The compiler simulates which linearization each component holds; if another call of the same component happened in between, it repeats the preparing call.
 4. **Allocation.** Copies into a vector that is not read in between are removed (the value is computed in place). Then each temporary vector gets a **slot** per state: a slot is reused as soon as the value it held is dead. The number of slots is the number of temporary vectors the plan needs on each state.
-5. **Dependencies** (`Dependencies.cpp`). For each instruction, the list of what it reads and writes: the storage of its vectors on each state (a slot of the pool, a kept vector, a vector of the scene, a vector owned by the program), its scalars, and its component. Instructions are visited in order. For each resource, the last instruction that wrote it and the instructions that read it since are recorded. An instruction waits for the last writer of everything it touches, and, for what it writes, for the readers since. Then the dependencies implied by others are removed. A propagation calls mappings outside the plan: it is ordered with all the mapping calls of the plan, and with the other propagations. The `Written` instructions are bookkeeping, done by the program in the order of the plan: they are not tasks. Sharing the slots of the pool creates dependencies between values that are unrelated; using more slots would give more parallelism.
+5. **Dependencies** (`impl/Dependencies.cpp`). For each instruction, the list of what it reads and writes: the storage of its vectors on each state (a slot of the pool, a kept vector, a vector of the scene, a vector owned by the program), its scalars, and its component. Instructions are visited in order. For each resource, the last instruction that wrote it and the instructions that read it since are recorded. An instruction waits for the last writer of everything it touches, and, for what it writes, for the readers since. Then the dependencies implied by others are removed. A propagation calls mappings outside the plan: it is ordered with all the mapping calls of the plan, and with the other propagations. The `Written` instructions are bookkeeping, done by the program in the order of the plan: they are not tasks. Sharing the slots of the pool creates dependencies between values that are unrelated; using more slots would give more parallelism.
 
 **Running.** The program allocates the slots once, in a pool shared by all its plans (so different plans reuse the same vectors), and keeps them until it is destroyed. Variables owned by the program have their own vectors. A run builds the `MultiVecId`s of the vectors and executes the instructions.
 
@@ -941,21 +950,31 @@ Coefficients are accumulated per component and per kind. Each kind must have a s
 
 ## 10. File map
 
+The module is in `Sofa/framework/Simulation/Expression`. The sources are in `src/sofa/simulation/expression`, in three groups:
+
+- the top folder: the **public API**, what components use;
+- `inspection/`: **printing**, to see what is computed and how (formulas, plans, tasks);
+- `impl/`: the **implementation** (the nodes of the expressions, the differentiation rules, the compiler). These files are not meant to be included by users: the public headers include what they need.
+
 | File | Contents |
 |---|---|
 | `Expressions.h` | umbrella header: include this one |
-| `Expression.h/.cpp` | IR: `Space`, `Op`, `Node`, `Graph` (hash-consing, canonicalization, `substitute`), handles `Scalar` / `Field` / `LinOp`, arithmetic, `retract`, `substitute` |
-| `Formula.h/.cpp` | readable formulas (`formula`) and the names of the vectors of a plan (`FormulaWriter`) |
-| `Rules.h/.cpp` | the differentiation rule table, `DiffOptions`, `MissingRulePolicy` |
-| `Differentiation.h/.cpp` | `grad`, `jvp`, `vjp`, `transpose`: forward and reverse sweeps |
+| `Expression.h/.cpp` | handles `Scalar` / `Field` / `LinOp`, arithmetic, `retract`, `dot`, `squaredNorm`, `substitute` |
 | `Context.h/.cpp` | variables, `potential`, `metric`, `project`, built from a `MappingGraph` |
-| `Plan.h/.cpp` | statements (`assign`, `evaluate`, `linearize`), and the plan: instructions, vectors, dependencies, `toString`, `tasksToString`, `toDot` |
-| `Compiler.h/.cpp` | statements to plan: emission, fusion, linearizations, allocation |
-| `Dependencies.cpp` | the order between the instructions of a plan (`dependenciesOf`): the tasks and what they wait for |
+| `Differentiation.h/.cpp` | `grad`, `jvp`, `vjp`, `transpose`: forward and reverse sweeps; `DiffOptions`, `MissingRulePolicy` |
+| `Statement.h/.cpp` | statements: `assign`, `evaluate`, `linearize` |
 | `Program.h/.cpp` | runs statements: plans cache, vectors, the executor (the only code calling SOFA), linearizations |
 | `LinearSystem.h/.cpp` | lowering of an operator to a SOFA `LinearSolver` |
-| `../../../../test/ExpressionBasics_test.cpp` | small tests, one concept each, on a single state: **start here** |
-| `../../../../test/Expression_test.cpp` | tests on a mapped scene (`X --SquareMapping--> Y`), checked against analytic values |
+| `config.h.in`, `init.h/.cpp` | module configuration (export macro), initialization |
+| `inspection/Formula.h/.cpp` | readable formulas (`formula`) and the names of the vectors of a plan (`FormulaWriter`) |
+| `inspection/PlanText.h/.cpp` | printing of a plan: `toString`, `tasksToString`, `toDot` |
+| `impl/Graph.h/.cpp` | IR: `Space`, `Op`, `Node`, `Graph` (hash-consing, canonicalization, `substitute`) |
+| `impl/Rules.h/.cpp` | the differentiation rule table |
+| `impl/Plan.h/.cpp` | the plan: instructions, vectors, dependencies |
+| `impl/Compiler.h/.cpp` | statements to plan: emission, fusion, linearizations, allocation |
+| `impl/Dependencies.h/.cpp` | the order between the instructions of a plan (`dependenciesOf`): the tasks and what they wait for |
+| `test/ExpressionBasics_test.cpp` | small tests, one concept each, on a single state: **start here** |
+| `test/Expression_test.cpp` | tests on a mapped scene (`X --SquareMapping--> Y`), checked against analytic values |
 
 ---
 

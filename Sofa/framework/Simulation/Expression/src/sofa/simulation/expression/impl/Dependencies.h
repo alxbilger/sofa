@@ -21,46 +21,10 @@
 ******************************************************************************/
 #pragma once
 
-#include <sofa/simulation/expression/Plan.h>
-#include <sofa/core/VecId.h>
-
-#include <functional>
+#include <sofa/simulation/expression/impl/Compiler.h>
 
 namespace sofa::simulation::expression
 {
-
-struct SOFA_SIMULATION_CORE_API CompileOptions
-{
-    /// Variables bound to the scene: a new value is pushed to the mapped states.
-    std::function<bool(const Node*)> isSceneVariable;
-
-    /// To compile the application of an operator: what does not depend on its seed is imported
-    /// from its linearization (see the Linearize statement) instead of being computed.
-    const Node* appliedSeed { nullptr };
-
-    /// The vector of the scene a variable is bound to, on a state (null if it is not bound to the
-    /// scene). Two variables bound to the same vector, e.g. x and position, are the same storage:
-    /// used for the dependencies between the instructions.
-    std::function<core::VecId(const Node*, const core::behavior::BaseMechanicalState*)> sceneVectorOf;
-};
-
-/**
- * @brief Compiles statements into a Plan.
- *
- * 1. Emission: each node needed by the statements becomes a few instructions, in the order of
- *    the statements. A node is computed once, until an assignment changes one of its inputs.
- *    Linear combinations (sums and scales) are flattened, and the component methods which add
- *    to their output (addForce, addDForce, addMDx, applyJT, applyDJT) add directly into the
- *    vector of the combination, with their factor, instead of using a vector of their own.
- * 2. Linearizations: before a call using the hidden state of a component (applyJ, addDForce...),
- *    the call preparing this state (apply, addForce...) is repeated if another call of the same
- *    component happened in between.
- * 3. Copies: a value copied into a vector, and not used afterwards, is computed in that vector.
- * 4. Allocation: each temporary vector gets, on each of its states, the first vector of the
- *    state which is free during its life time.
- * 5. Dependencies: the order between the instructions (see dependenciesOf).
- */
-SOFA_SIMULATION_CORE_API Plan compile(const Statements& statements, const CompileOptions& options);
 
 /**
  * @brief The order between the instructions of a plan: for each instruction, the instructions
@@ -84,7 +48,7 @@ SOFA_SIMULATION_CORE_API Plan compile(const Statements& statements, const Compil
  * Only the direct dependencies are kept: if B waits for A and C waits for B, C does not list A.
  * The bookkeeping instructions (Written) are not tasks: they have no dependency.
  */
-SOFA_SIMULATION_CORE_API sofa::type::vector<sofa::type::vector<int>> dependenciesOf(const Plan& plan,
+SOFA_SIMULATION_EXPRESSION_API sofa::type::vector<sofa::type::vector<int>> dependenciesOf(const Plan& plan,
                                                                                     const CompileOptions& options);
 
 }  // namespace sofa::simulation::expression

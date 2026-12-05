@@ -20,7 +20,7 @@
 * Contact information: contact@sofa-framework.org                             *
 ******************************************************************************/
 #include <sofa/simulation/expression/Program.h>
-#include <sofa/simulation/expression/Compiler.h>
+#include <sofa/simulation/expression/impl/Compiler.h>
 
 #include <sofa/core/BaseMapping.h>
 #include <sofa/core/behavior/BaseForceField.h>

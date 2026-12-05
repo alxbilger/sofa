@@ -21,45 +21,17 @@
 ******************************************************************************/
 #pragma once
 
-#include <sofa/simulation/expression/Expression.h>
+#include <sofa/simulation/expression/Statement.h>
 
 /**
  * @file Plan.h
- * @brief What a Program runs: statements, compiled into a Plan, a flat list of instructions.
+ * @brief Statements compiled into a Plan: a flat list of instructions, and the vectors they use.
  */
 namespace sofa::simulation::expression
 {
 
-/// One thing to compute.
-struct SOFA_SIMULATION_CORE_API Statement
-{
-    enum class Kind
-    {
-        Assign,    ///< target <- value
-        Evaluate,  ///< compute the scalar value
-        Linearize  ///< prepare the application of the operator (target: seed, value: output)
-    };
-    Kind kind;
-    NodePtr target;
-    NodePtr value;
-};
-using Statements = sofa::type::vector<Statement>;
-
-/// variable <- value. The variable must have been created by the Context.
-SOFA_SIMULATION_CORE_API Statement assign(const Field& variable, const Field& value);
-
-/// Computes s. Read its value with Program::value.
-SOFA_SIMULATION_CORE_API Statement evaluate(const Scalar& s);
-
-/**
- * @brief Prepares the application of an operator: calls the components at the point where the
- * operator is linearized (e.g. addForce before addDForce), and keeps the vectors that its
- * application reads. Program::apply and LinearSystem then reuse this linearization.
- */
-SOFA_SIMULATION_CORE_API Statement linearize(const LinOp& op);
-
 /// A component whose hidden state is prepared by one call and used by others (see Node::linearization).
-struct SOFA_SIMULATION_CORE_API Linearization
+struct SOFA_SIMULATION_EXPRESSION_API Linearization
 {
     const void* component { nullptr };
     char what { 0 };            ///< 'J': mapping applied at a point ; 'K': mapping prepared for a
@@ -74,7 +46,7 @@ struct SOFA_SIMULATION_CORE_API Linearization
  * Operands are indices of vectors in the Plan (or of scalars for the scalar instructions).
  * -1 means no operand.
  */
-struct SOFA_SIMULATION_CORE_API Instruction
+struct SOFA_SIMULATION_EXPRESSION_API Instruction
 {
     enum class Kind
     {
@@ -115,7 +87,7 @@ struct SOFA_SIMULATION_CORE_API Instruction
 };
 
 /// A vector of a plan: one vector of each of its states.
-struct SOFA_SIMULATION_CORE_API Vector
+struct SOFA_SIMULATION_EXPRESSION_API Vector
 {
     enum class Kind
     {
@@ -137,10 +109,9 @@ struct SOFA_SIMULATION_CORE_API Vector
 /**
  * @brief Compiled statements: the instructions, and the vectors they use.
  *
- * Built by compile() (Compiler.h), run by a Program. Printing it lists the operations
- * actually executed.
+ * Built by compile() (impl/Compiler.h), run by a Program. To print it, see inspection/PlanText.h.
  */
-struct SOFA_SIMULATION_CORE_API Plan
+struct SOFA_SIMULATION_EXPRESSION_API Plan
 {
     Statements statements;
     sofa::type::vector<std::string> descriptions; ///< of the statements, for printing
@@ -161,19 +132,9 @@ struct SOFA_SIMULATION_CORE_API Plan
     /**
      * For each instruction, the instructions which must be finished before it starts (indices in
      * instructions, only the direct ones). Instructions which do not depend on each other could
-     * run in parallel. See dependenciesOf() in Compiler.h for the rules.
+     * run in parallel. See dependenciesOf() in impl/Dependencies.h for the rules.
      */
     sofa::type::vector<sofa::type::vector<int>> dependencies;
-
-    /// The instructions, numbered as in the plan.
-    [[nodiscard]] std::string toString() const;
-
-    /// The instructions as tasks: each one with the tasks it waits for, then the stages (the tasks
-    /// of a stage only wait for tasks of the previous stages).
-    [[nodiscard]] std::string tasksToString() const;
-
-    /// The graph of the tasks, in the Graphviz format (e.g. dot -Tsvg plan.dot -o plan.svg).
-    [[nodiscard]] std::string toDot() const;
 };
 
 }  // namespace sofa::simulation::expression

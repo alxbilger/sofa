@@ -21,7 +21,7 @@
 ******************************************************************************/
 #pragma once
 
-#include <sofa/simulation/config.h>
+#include <sofa/simulation/expression/config.h>
 #include <sofa/core/fwd.h>
 #include <sofa/type/vector.h>
 
@@ -31,12 +31,10 @@
 #include <string>
 
 /**
- * @file Expression.h
- * @brief Expressions: a graph of nodes, each node being one call of a component (or a simple
- * operation on vectors). Building an expression evaluates nothing.
- *
- * Users manipulate the handles at the end of this file (Scalar, Field, LinOp). The nodes and
- * the Graph are the internal representation, used by the other files of the library.
+ * @file Graph.h
+ * @brief The internal representation of the expressions: a graph of nodes, each node being
+ * one call of a component (or a simple operation on vectors). Users manipulate the handles of
+ * Expression.h; the nodes and the Graph are used by the other files of the library.
  */
 namespace sofa::simulation::expression
 {
@@ -76,14 +74,14 @@ enum class Op
     MetricProduct       ///< (y, t) M(y) t                    BaseMass::addMDx
 };
 
-SOFA_SIMULATION_CORE_API const char* toString(Op op);
+SOFA_SIMULATION_EXPRESSION_API const char* toString(Op op);
 
 struct Node;
 using NodePtr = std::shared_ptr<const Node>;
 using StateList = sofa::type::vector<core::behavior::BaseMechanicalState*>;
 
 /// A node of an expression. Nodes are immutable and created by a Graph.
-struct SOFA_SIMULATION_CORE_API Node
+struct SOFA_SIMULATION_EXPRESSION_API Node
 {
     Op op { Op::Zero };
     Space space { Space::Scalar };
@@ -121,7 +119,7 @@ struct SOFA_SIMULATION_CORE_API Node
  * zero terms are dropped, linear ops of zero are zero, and a linear op pulls the factor of its
  * linear input out (J^T (a c) = a J^T c).
  */
-class SOFA_SIMULATION_CORE_API Graph
+class SOFA_SIMULATION_EXPRESSION_API Graph
 {
 public:
     NodePtr variable(Space space, const StateList& states, const std::string& name);
@@ -173,100 +171,10 @@ private:
 
 /// The nodes reachable from @p roots, each one after its inputs (and its linearization if
 /// @p withLinearizations).
-SOFA_SIMULATION_CORE_API sofa::type::vector<const Node*> topologicalOrder(
+SOFA_SIMULATION_EXPRESSION_API sofa::type::vector<const Node*> topologicalOrder(
     const sofa::type::vector<NodePtr>& roots, bool withLinearizations);
 
 /// Union of two sorted state lists.
-SOFA_SIMULATION_CORE_API StateList unionOf(const StateList& a, const StateList& b);
-
-/*****************************************************************************************
- * Handles: what users manipulate. Cheap to copy; they keep their Graph alive.
- *****************************************************************************************/
-
-class SOFA_SIMULATION_CORE_API Expr
-{
-public:
-    Expr() = default;
-    Expr(std::shared_ptr<Graph> graph, NodePtr node) : m_graph(std::move(graph)), m_node(std::move(node)) {}
-
-    [[nodiscard]] const NodePtr& node() const { return m_node; }
-    [[nodiscard]] const std::shared_ptr<Graph>& graph() const { return m_graph; }
-    [[nodiscard]] bool isNull() const { return m_node == nullptr; }
-
-protected:
-    std::shared_ptr<Graph> m_graph;
-    NodePtr m_node;
-};
-
-/// A real number, e.g. an energy.
-class SOFA_SIMULATION_CORE_API Scalar : public Expr
-{
-public:
-    using Expr::Expr;
-};
-
-/// A point, tangent or cotangent field: one vector per state.
-class SOFA_SIMULATION_CORE_API Field : public Expr
-{
-public:
-    using Expr::Expr;
-    [[nodiscard]] Space space() const { return m_node->space; }
-};
-
-/**
- * @brief A linear operator, e.g. a Hessian. It is an expression linear in a variable, its
- * seed: applying the operator to t replaces the seed by t. A null output is the zero operator.
- */
-class SOFA_SIMULATION_CORE_API LinOp
-{
-public:
-    LinOp() = default;
-    LinOp(std::shared_ptr<Graph> graph, NodePtr seed, NodePtr output)
-        : m_graph(std::move(graph)), m_seed(std::move(seed)), m_output(std::move(output)) {}
-
-    [[nodiscard]] const NodePtr& seed() const { return m_seed; }
-    [[nodiscard]] const NodePtr& output() const { return m_output; }
-    [[nodiscard]] const std::shared_ptr<Graph>& graph() const { return m_graph; }
-    [[nodiscard]] bool isZero() const { return m_output == nullptr || m_output->isZero(); }
-
-    /// The operator applied to @p t.
-    [[nodiscard]] Field operator()(const Field& t) const;
-
-private:
-    std::shared_ptr<Graph> m_graph;
-    NodePtr m_seed;
-    NodePtr m_output;
-};
-
-SOFA_SIMULATION_CORE_API Scalar operator+(const Scalar& a, const Scalar& b);
-SOFA_SIMULATION_CORE_API Scalar operator*(SReal a, const Scalar& s);
-SOFA_SIMULATION_CORE_API Field operator+(const Field& a, const Field& b);
-SOFA_SIMULATION_CORE_API Field operator-(const Field& a, const Field& b);
-SOFA_SIMULATION_CORE_API Field operator-(const Field& a);
-SOFA_SIMULATION_CORE_API Field operator*(SReal a, const Field& f);
-SOFA_SIMULATION_CORE_API LinOp operator+(const LinOp& a, const LinOp& b);
-SOFA_SIMULATION_CORE_API LinOp operator-(const LinOp& a, const LinOp& b);
-SOFA_SIMULATION_CORE_API LinOp operator-(const LinOp& a);
-SOFA_SIMULATION_CORE_API LinOp operator*(SReal a, const LinOp& op);
-
-/// The point x moved along the tangent t: x (+) t.
-SOFA_SIMULATION_CORE_API Field retract(const Field& x, const Field& t);
-
-/// |u|^2, for a tangent or a cotangent field.
-SOFA_SIMULATION_CORE_API Scalar squaredNorm(const Field& u);
-
-/// <c, t>: a cotangent applied to a tangent, e.g. a force and a displacement give a work. The
-/// order of the arguments does not matter.
-SOFA_SIMULATION_CORE_API Scalar dot(const Field& c, const Field& t);
-
-/**
- * @brief @p e in which the sub-expression @p what is replaced by @p by.
- *
- * Typical use: write an expression at a point x, then make x a function of another variable
- * (x = x0 (+) h v), so that differentiating with respect to v follows the dependency.
- */
-SOFA_SIMULATION_CORE_API Field substitute(const Field& e, const Field& what, const Field& by);
-SOFA_SIMULATION_CORE_API Scalar substitute(const Scalar& e, const Field& what, const Field& by);
-SOFA_SIMULATION_CORE_API LinOp substitute(const LinOp& op, const Field& what, const Field& by);
+SOFA_SIMULATION_EXPRESSION_API StateList unionOf(const StateList& a, const StateList& b);
 
 }  // namespace sofa::simulation::expression

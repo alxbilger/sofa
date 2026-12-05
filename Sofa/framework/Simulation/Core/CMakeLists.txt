@@ -82,16 +82,6 @@ set(HEADER_FILES
     ${SRC_ROOT}/events/SolveConstraintSystemEndEvent.h
     ${SRC_ROOT}/events/UpdateMappingEndEvent.h
 
-    ${SRC_ROOT}/expression/Expressions.h
-    ${SRC_ROOT}/expression/Compiler.h
-    ${SRC_ROOT}/expression/Context.h
-    ${SRC_ROOT}/expression/Differentiation.h
-    ${SRC_ROOT}/expression/Expression.h
-    ${SRC_ROOT}/expression/Formula.h
-    ${SRC_ROOT}/expression/Plan.h
-    ${SRC_ROOT}/expression/Program.h
-    ${SRC_ROOT}/expression/LinearSystem.h
-    ${SRC_ROOT}/expression/Rules.h
     ${SRC_ROOT}/mappinggraph/BaseMappingGraphNode.h
     ${SRC_ROOT}/mappinggraph/CallableVisitor.h
     ${SRC_ROOT}/mappinggraph/ComponentGroupMappingGraphNode.h
@@ -250,16 +240,6 @@ set(SOURCE_FILES
     ${SRC_ROOT}/events/SolveConstraintSystemEndEvent.cpp
     ${SRC_ROOT}/events/UpdateMappingEndEvent.cpp
 
-    ${SRC_ROOT}/expression/Compiler.cpp
-    ${SRC_ROOT}/expression/Context.cpp
-    ${SRC_ROOT}/expression/Dependencies.cpp
-    ${SRC_ROOT}/expression/Differentiation.cpp
-    ${SRC_ROOT}/expression/Expression.cpp
-    ${SRC_ROOT}/expression/Formula.cpp
-    ${SRC_ROOT}/expression/Plan.cpp
-    ${SRC_ROOT}/expression/Program.cpp
-    ${SRC_ROOT}/expression/LinearSystem.cpp
-    ${SRC_ROOT}/expression/Rules.cpp
     ${SRC_ROOT}/mappinggraph/BaseMappingGraphNode.cpp
     ${SRC_ROOT}/mappinggraph/ExportDot.cpp
     ${SRC_ROOT}/mappinggraph/MappingGraphAlgorithms.cpp

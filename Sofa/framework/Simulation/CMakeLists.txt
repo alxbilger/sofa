@@ -3,7 +3,7 @@ project(Sofa.Simulation LANGUAGES CXX)
 
 set(SOFASIMULATION_SOURCE_DIR "src/sofa/simulation")
 
-set(SOFASIMULATION_DIRS Core Common Graph)
+set(SOFASIMULATION_DIRS Core Expression Common Graph)
 set(SOFASIMULATION_TARGETS)
 foreach(simulation_dir ${SOFASIMULATION_DIRS})
     sofa_add_subdirectory(library ${simulation_dir} ${PROJECT_NAME}.${simulation_dir} ON)

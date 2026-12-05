@@ -27,9 +27,13 @@
  * evaluation and the solution of linear systems. See README.md in this directory.
  *
  * 1. Expression.h, Context.h: build expressions (graphs of component calls). Nothing is computed.
- * 2. Rules.h, Differentiation.h: derive expressions from expressions (grad, jvp, vjp).
- * 3. Plan.h, Compiler.h, Program.h: compile statements into a plan of component calls, and run it.
+ * 2. Differentiation.h: derive expressions from expressions (grad, jvp, vjp).
+ * 3. Statement.h, Program.h: statements, compiled into a plan of component calls, and run.
  * 4. LinearSystem.h: solve A u = b with any SOFA LinearSolver, A being an operator.
+ * 5. inspection/: print what is computed (formula) and how (the plan, its tasks).
+ *
+ * The files of impl/ are the implementation (the nodes, the rules, the compiler): they are not
+ * meant to be included by users.
  *
  * @code
  * expression::Context ctx(mappingGraph);
@@ -50,11 +54,10 @@
  * @endcode
  */
 #include <sofa/simulation/expression/Expression.h>
-#include <sofa/simulation/expression/Formula.h>
-#include <sofa/simulation/expression/Rules.h>
-#include <sofa/simulation/expression/Differentiation.h>
 #include <sofa/simulation/expression/Context.h>
-#include <sofa/simulation/expression/Plan.h>
-#include <sofa/simulation/expression/Compiler.h>
+#include <sofa/simulation/expression/Differentiation.h>
+#include <sofa/simulation/expression/Statement.h>
 #include <sofa/simulation/expression/Program.h>
 #include <sofa/simulation/expression/LinearSystem.h>
+#include <sofa/simulation/expression/inspection/Formula.h>
+#include <sofa/simulation/expression/inspection/PlanText.h>

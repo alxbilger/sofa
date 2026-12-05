@@ -33,7 +33,7 @@ namespace sofa::simulation::expression
 /**
  * @brief Human-readable formula of an expression, in mathematical notation.
  *
- * formula() shows what is computed. Program::plan(...).toString() shows how: the list of the
+ * formula() shows what is computed. toString(program.plan(...)) shows how: the list of the
  * component calls and vector operations.
  *
  * Example, for X --phi--> Y with scalar functions psi1 on X and psi2 on Y:
@@ -70,11 +70,11 @@ namespace sofa::simulation::expression
  *   otherwise p1, t1, c1, s1 for a point, a tangent, a cotangent or a scalar.
  * The zero rate of a potential without rate is omitted.
  */
-SOFA_SIMULATION_CORE_API std::string formula(const Scalar& s, const std::string& name = "E");
-SOFA_SIMULATION_CORE_API std::string formula(const Field& f, const std::string& name = "f");
+SOFA_SIMULATION_EXPRESSION_API std::string formula(const Scalar& s, const std::string& name = "E");
+SOFA_SIMULATION_EXPRESSION_API std::string formula(const Field& f, const std::string& name = "f");
 
 /// Formula of the application of the operator to its seed: "A(dx) = ...".
-SOFA_SIMULATION_CORE_API std::string formula(const LinOp& op, const std::string& name = "A");
+SOFA_SIMULATION_EXPRESSION_API std::string formula(const LinOp& op, const std::string& name = "A");
 
 /**
  * @brief Readable names and one-level formulas of the nodes of expressions.
@@ -83,7 +83,7 @@ SOFA_SIMULATION_CORE_API std::string formula(const LinOp& op, const std::string&
  * Naming::Shared, only the sub-expressions worth a name are named (see formula()). With
  * Naming::All, every computed node is named (each one is a vector of a plan).
  */
-class SOFA_SIMULATION_CORE_API FormulaWriter
+class SOFA_SIMULATION_EXPRESSION_API FormulaWriter
 {
 public:
     enum class Naming { Shared, All };

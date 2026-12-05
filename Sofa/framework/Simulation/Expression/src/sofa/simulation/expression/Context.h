@@ -48,7 +48,7 @@ namespace sofa::simulation::expression
  *   which a Program reads, and writes when they are assigned;
  * - newPoint(), newTangent() are vectors owned by the Program (allocated on first use, zero).
  */
-class SOFA_SIMULATION_CORE_API Context
+class SOFA_SIMULATION_EXPRESSION_API Context
 {
 public:
     explicit Context(const MappingGraph& mappingGraph);
