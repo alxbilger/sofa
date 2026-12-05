@@ -29,52 +29,52 @@
 namespace sofa::component::integrationscheme::backward
 {
 
-namespace expr = sofa::simulation::expression;
+namespace expression = sofa::simulation::expression;
 
 struct NewtonBackwardEulerIntegrationScheme::Model
 {
-    expr::Context ctx;
-    expr::Program program { ctx };
+    expression::Context context;
+    expression::Program program { context };
     sofa::type::vector<std::string> neglectedTerms;
     SReal h;
     core::MultiVecCoordId xResult;
     core::MultiVecDerivId vResult;
 
-    expr::Field position, velocity; // state of the scene at the beginning of the time step
-    expr::Field x, v, f;            // state of the scene: point, unknown velocity, force
-    expr::Field x0, v0, dv, b;      // owned by the program
-    expr::Field xOfV, force, rhs;
-    expr::LinearOperator A;
-    std::unique_ptr<expr::LinearSystem> system;
+    expression::Field position, velocity; // state of the scene at the beginning of the time step
+    expression::Field x, v, f;            // state of the scene: point, unknown velocity, force
+    expression::Field x0, v0, dv, b;      // owned by the program
+    expression::Field xOfV, force, rhs;
+    expression::LinearOperator A;
+    std::unique_ptr<expression::LinearSystem> system;
     std::string formulas; ///< human-readable residual and operator
 
     Model(const simulation::MappingGraph& graph, core::MultiVecCoordId xResult, core::MultiVecDerivId vResult,
           SReal h, SReal rM, SReal rK, core::behavior::LinearSolver* solver)
-        : ctx(graph), h(h), xResult(xResult), vResult(vResult)
-        , position(ctx.point("position")), velocity(ctx.tangent("velocity"))
-        , x(ctx.point("x", xResult)), v(ctx.tangent("v", vResult)), f(ctx.cotangent("f"))
-        , x0(ctx.newPoint("x0")), v0(ctx.newTangent("v0")), dv(ctx.newTangent("dv")), b(ctx.newCotangent("b"))
+        : context(graph), h(h), xResult(xResult), vResult(vResult)
+        , position(context.point("position")), velocity(context.tangent("velocity"))
+        , x(context.point("x", xResult)), v(context.tangent("v", vResult)), f(context.cotangent("f"))
+        , x0(context.newPoint("x0")), v0(context.newTangent("v0")), dv(context.newTangent("dv")), b(context.newCotangent("b"))
     {
-        const expr::DiffOptions neglect { expr::MissingRulePolicy::Neglect, &neglectedTerms };
+        const expression::DifferentiationOptions neglect { expression::MissingRulePolicy::Neglect, &neglectedTerms };
 
-        const auto g = expr::grad(ctx.potential(x, v), x);
-        const auto M = ctx.metric(x);
-        const auto R = (1 / h) * M(v - v0) + g + rM * M(v) + rK * expr::grad(g, x, neglect)(v);
+        const auto g = expression::gradient(context.potential(x, v), x);
+        const auto M = context.metric(x);
+        const auto R = (1 / h) * M(v - v0) + g + rM * M(v) + rK * expression::gradient(g, x, neglect)(v);
 
         // x is a function of the unknown, x(v) = x0 (+) h v, kept in the scene by the updates of v:
         // the residual and its derivative are evaluated at x
-        xOfV = expr::retract(x0, h * v);
-        A = expr::substitute(expr::grad(expr::substitute(R, x, xOfV), v, neglect), xOfV, x);
+        xOfV = expression::retract(x0, h * v);
+        A = expression::substitute(expression::gradient(expression::substitute(R, x, xOfV), v, neglect), xOfV, x);
 
         force = -g;
-        rhs = ctx.project(-R);
-        system = std::make_unique<expr::LinearSystem>(program, A, solver);
-        formulas = expr::formula(R, "R") + expr::formula(A, "A");
+        rhs = context.project(-R);
+        system = std::make_unique<expression::LinearSystem>(program, A, solver);
+        formulas = expression::formula(R, "R") + expression::formula(A, "A");
     }
 
     bool isUpToDate(core::MultiVecCoordId xr, core::MultiVecDerivId vr, SReal dt) const
     {
-        return ctx.isUpToDate() && dt == h && xr.getDefaultId() == xResult.getDefaultId()
+        return context.isUpToDate() && dt == h && xr.getDefaultId() == xResult.getDefaultId()
             && vr.getDefaultId() == vResult.getDefaultId();
     }
 };
@@ -104,10 +104,10 @@ void NewtonBackwardEulerIntegrationScheme::doSetupIntegrationStep(const core::Ex
 
     // start from the current state of the scene, with the initial guess v = v0
     auto& m = *m_model;
-    m.program.run({ expr::assign(m.x0, m.position),
-                    expr::assign(m.v0, m.velocity),
-                    expr::assign(m.v, m.v0),
-                    expr::assign(m.x, m.xOfV) });
+    m.program.run({ expression::assign(m.x0, m.position),
+                    expression::assign(m.v0, m.velocity),
+                    expression::assign(m.v, m.v0),
+                    expression::assign(m.x, m.xOfV) });
 }
 
 void NewtonBackwardEulerIntegrationScheme::integrate(const core::ExecParams* params, SReal dt,
@@ -136,7 +136,7 @@ void NewtonBackwardEulerIntegrationScheme::computeRHS(bool)
     // in one run, so that the forces are computed once: for f (exposed to the other
     // components), for the right-hand side, and for the linearization of A
     auto& m = *m_model;
-    m.program.run({ expr::assign(m.f, m.force), expr::assign(m.b, m.rhs), expr::linearize(m.A) });
+    m.program.run({ expression::assign(m.f, m.force), expression::assign(m.b, m.rhs), expression::linearize(m.A) });
 }
 
 SReal NewtonBackwardEulerIntegrationScheme::evaluateResidual()
@@ -159,7 +159,7 @@ void NewtonBackwardEulerIntegrationScheme::solveLinearEquation()
 void NewtonBackwardEulerIntegrationScheme::updateStatesFromLinearSolution(SReal alpha, bool)
 {
     auto& m = *m_model;
-    m.program.run({ expr::assign(m.v, m.v + alpha * m.dv), expr::assign(m.x, m.xOfV) });
+    m.program.run({ expression::assign(m.v, m.v + alpha * m.dv), expression::assign(m.x, m.xOfV) });
 }
 
 void registerNewtonBackwardEulerIntegrationScheme(sofa::core::ObjectFactory* factory)

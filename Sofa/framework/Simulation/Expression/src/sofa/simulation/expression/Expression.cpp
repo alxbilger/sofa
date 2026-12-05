@@ -21,118 +21,154 @@
 ******************************************************************************/
 #include <sofa/simulation/expression/Expression.h>
 
-#include <sofa/core/BaseMapping.h>
-#include <sofa/core/behavior/BaseForceField.h>
-#include <sofa/core/behavior/BaseMass.h>
-#include <sofa/core/behavior/BaseMechanicalState.h>
-
-#include <algorithm>
-#include <functional>
 #include <stdexcept>
-#include <unordered_map>
-#include <unordered_set>
 
 namespace sofa::simulation::expression
 {
 
-/*****************************************************************************************
- * Handles
- *****************************************************************************************/
-
 namespace
 {
-const std::shared_ptr<Graph>& graphOf(const Expr& a, const Expr& b)
+
+/// The graph of both expressions: they must have been built by the same Context.
+const std::shared_ptr<Graph>& graphOf(const Expression& first, const Expression& second)
 {
-    if (a.graph() != b.graph()) throw std::invalid_argument("expression: expressions from different graphs");
-    return a.graph();
+    if (first.graph() != second.graph())
+    {
+        throw std::invalid_argument("expression: expressions from different graphs");
+    }
+    return first.graph();
 }
+
 }  // namespace
 
-Scalar operator+(const Scalar& a, const Scalar& b)
+
+/*****************************************************************************************
+ * Scalars and fields
+ *****************************************************************************************/
+
+Scalar operator+(const Scalar& first, const Scalar& second)
 {
-    const auto& g = graphOf(a, b);
-    return { g, g->sum({ a.node(), b.node() }) };
+    const auto& graph = graphOf(first, second);
+    return { graph, graph->sum({ first.node(), second.node() }) };
 }
 
-Scalar operator*(SReal a, const Scalar& s)
+Scalar operator*(SReal factor, const Scalar& scalar)
 {
-    return { s.graph(), s.graph()->scale(a, s.node()) };
+    return { scalar.graph(), scalar.graph()->scale(factor, scalar.node()) };
 }
 
-Field operator+(const Field& a, const Field& b)
+Field operator+(const Field& first, const Field& second)
 {
-    const auto& g = graphOf(a, b);
-    return { g, g->sum({ a.node(), b.node() }) };
+    const auto& graph = graphOf(first, second);
+    return { graph, graph->sum({ first.node(), second.node() }) };
 }
 
-Field operator-(const Field& a, const Field& b) { return a + (-1 * b); }
-Field operator-(const Field& a) { return -1 * a; }
-
-Field operator*(SReal a, const Field& f)
+Field operator-(const Field& first, const Field& second)
 {
-    return { f.graph(), f.graph()->scale(a, f.node()) };
+    return first + (-1 * second);
 }
 
-Field retract(const Field& x, const Field& t)
+Field operator-(const Field& field)
 {
-    const auto& g = graphOf(x, t);
-    return { g, g->retract(x.node(), t.node()) };
+    return -1 * field;
 }
 
-Scalar squaredNorm(const Field& u)
+Field operator*(SReal factor, const Field& field)
 {
-    return { u.graph(), u.graph()->squaredNorm(u.node()) };
+    return { field.graph(), field.graph()->scale(factor, field.node()) };
 }
 
-Scalar dot(const Field& c, const Field& t)
+Field retract(const Field& point, const Field& tangent)
 {
-    const auto& g = graphOf(c, t);
-    return { g, g->dot(c.node(), t.node()) };
+    const auto& graph = graphOf(point, tangent);
+    return { graph, graph->retract(point.node(), tangent.node()) };
 }
 
-Field substitute(const Field& e, const Field& what, const Field& by)
+Scalar squaredNorm(const Field& field)
 {
-    const auto& g = graphOf(e, by);
-    return { g, g->substitute(e.node(), { { what.node().get(), by.node() } }) };
+    return { field.graph(), field.graph()->squaredNorm(field.node()) };
 }
 
-Scalar substitute(const Scalar& e, const Field& what, const Field& by)
+Scalar dot(const Field& cotangent, const Field& tangent)
 {
-    const auto& g = graphOf(e, by);
-    return { g, g->substitute(e.node(), { { what.node().get(), by.node() } }) };
+    const auto& graph = graphOf(cotangent, tangent);
+    return { graph, graph->dot(cotangent.node(), tangent.node()) };
 }
 
-LinearOperator substitute(const LinearOperator& linearOperator, const Field& what, const Field& by)
+Field substitute(const Field& expression, const Field& replaced, const Field& replacement)
 {
-    if (linearOperator.isZero()) return linearOperator;
-    return { linearOperator.graph(), linearOperator.seed(), linearOperator.graph()->substitute(linearOperator.output(), { { what.node().get(), by.node() } }) };
+    const auto& graph = graphOf(expression, replacement);
+    return { graph, graph->substitute(expression.node(), { { replaced.node().get(), replacement.node() } }) };
 }
 
-Field LinearOperator::operator()(const Field& t) const
+Scalar substitute(const Scalar& expression, const Field& replaced, const Field& replacement)
 {
-    if (isZero()) return { t.graph(), t.graph()->zero(Space::Cotangent, m_output ? m_output->states : t.node()->states) };
-    return { m_graph, m_graph->substitute(m_output, { { m_seed.get(), t.node() } }) };
+    const auto& graph = graphOf(expression, replacement);
+    return { graph, graph->substitute(expression.node(), { { replaced.node().get(), replacement.node() } }) };
 }
 
-LinearOperator operator+(const LinearOperator& a, const LinearOperator& b)
+
+/*****************************************************************************************
+ * Linear operators
+ *****************************************************************************************/
+
+Field LinearOperator::operator()(const Field& tangent) const
 {
-    if (a.isZero()) return b;
-    if (b.isZero()) return a;
-    auto& g = *a.graph();
-    // both operators are rewritten with a common seed
-    const auto seed = g.freshVariable(Space::Tangent, unionOf(a.seed()->states, b.seed()->states), "seed");
-    const auto oa = g.substitute(a.output(), { { a.seed().get(), seed } });
-    const auto ob = g.substitute(b.output(), { { b.seed().get(), seed } });
-    return { a.graph(), seed, g.sum({ oa, ob }) };
+    if (isZero())
+    {
+        const StateList& states = m_output ? m_output->states : tangent.node()->states;
+        return { tangent.graph(), tangent.graph()->zero(Space::Cotangent, states) };
+    }
+    return { m_graph, m_graph->substitute(m_output, { { m_seed.get(), tangent.node() } }) };
 }
 
-LinearOperator operator-(const LinearOperator& a, const LinearOperator& b) { return a + (-1 * b); }
-LinearOperator operator-(const LinearOperator& a) { return -1 * a; }
-
-LinearOperator operator*(SReal a, const LinearOperator& linearOperator)
+LinearOperator operator+(const LinearOperator& first, const LinearOperator& second)
 {
-    if (linearOperator.isZero()) return linearOperator;
-    return { linearOperator.graph(), linearOperator.seed(), linearOperator.graph()->scale(a, linearOperator.output()) };
+    if (first.isZero())
+    {
+        return second;
+    }
+    if (second.isZero())
+    {
+        return first;
+    }
+
+    // both operators are written with a common seed, then their outputs are added
+    Graph& graph = *first.graph();
+    const NodePtr seed = graph.freshVariable(Space::Tangent, unionOf(first.seed()->states, second.seed()->states), "seed");
+    const NodePtr firstOutput = graph.substitute(first.output(), { { first.seed().get(), seed } });
+    const NodePtr secondOutput = graph.substitute(second.output(), { { second.seed().get(), seed } });
+    return { first.graph(), seed, graph.sum({ firstOutput, secondOutput }) };
+}
+
+LinearOperator operator-(const LinearOperator& first, const LinearOperator& second)
+{
+    return first + (-1 * second);
+}
+
+LinearOperator operator-(const LinearOperator& linearOperator)
+{
+    return -1 * linearOperator;
+}
+
+LinearOperator operator*(SReal factor, const LinearOperator& linearOperator)
+{
+    if (linearOperator.isZero())
+    {
+        return linearOperator;
+    }
+    return { linearOperator.graph(), linearOperator.seed(), linearOperator.graph()->scale(factor, linearOperator.output()) };
+}
+
+LinearOperator substitute(const LinearOperator& linearOperator, const Field& replaced, const Field& replacement)
+{
+    if (linearOperator.isZero())
+    {
+        return linearOperator;
+    }
+
+    const NodePtr output = linearOperator.graph()->substitute(linearOperator.output(), { { replaced.node().get(), replacement.node() } });
+    return { linearOperator.graph(), linearOperator.seed(), output };
 }
 
 }  // namespace sofa::simulation::expression

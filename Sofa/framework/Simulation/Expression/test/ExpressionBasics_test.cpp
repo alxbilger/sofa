@@ -51,7 +51,7 @@ using DataTypes = defaulttype::Vec1Types;
 using Coord = DataTypes::Coord;
 using Deriv = DataTypes::Deriv;
 using MechanicalObject1D = component::statecontainer::MechanicalObject<DataTypes>;
-namespace expr = simulation::expression;
+namespace expression = simulation::expression;
 
 /// psi(x; r) = sum_i 1/2 a (x_i - p)^2 ; SOFA computes f = -g = -(a (x - p) + d r)
 class Quadratic : public core::behavior::ForceField<DataTypes>
@@ -186,11 +186,11 @@ protected:
 };
 
 /// The position of the first task with this action, calling this component (any task if the name is empty).
-int positionOfTask(const expr::Plan& plan, expr::Task::Action action, const std::string& componentName = "")
+int positionOfTask(const expression::Plan& plan, expression::Task::Action action, const std::string& componentName = "")
 {
     for (std::size_t position = 0; position < plan.tasks.size(); ++position)
     {
-        const expr::Task& task = plan.tasks[position];
+        const expression::Task& task = plan.tasks[position];
         if (task.action != action)
         {
             continue;
@@ -219,7 +219,7 @@ int positionOfTask(const expr::Plan& plan, expr::Task::Action action, const std:
 }
 
 /// Does the task wait for the other one, directly or through other tasks?
-bool waitsFor(const expr::Plan& plan, int task, int other)
+bool waitsFor(const expression::Plan& plan, int task, int other)
 {
     for (const int dependency : plan.dependencies[task])
     {
@@ -237,13 +237,13 @@ bool waitsFor(const expr::Plan& plan, int task, int other)
 
 TEST_F(ExpressionBasics, BuildingExpressionsEvaluatesNothing)
 {
-    expr::Context ctx(mappingGraph);
-    const auto x = ctx.point();
-    const auto E = ctx.potential(x);
-    const auto g = expr::grad(E, x);
-    const auto H = expr::grad(g, x);
+    expression::Context context(mappingGraph);
+    const auto x = context.point();
+    const auto E = context.potential(x);
+    const auto g = expression::gradient(E, x);
+    const auto H = expression::gradient(g, x);
 
-    expr::Program program(ctx);
+    expression::Program program(context);
     EXPECT_EQ(program.numberOfComponentCalls(), 0u); // no component was called yet
 
     program.evaluate(E);
@@ -252,41 +252,41 @@ TEST_F(ExpressionBasics, BuildingExpressionsEvaluatesNothing)
 
 TEST_F(ExpressionBasics, EachExpressionHasASpace)
 {
-    expr::Context ctx(mappingGraph);
-    const auto x = ctx.point();
-    const auto v = ctx.tangent();
-    const auto E = ctx.potential(x);
-    const auto g = expr::grad(E, x);
-    const auto H = expr::grad(g, x);
+    expression::Context context(mappingGraph);
+    const auto x = context.point();
+    const auto v = context.tangent();
+    const auto E = context.potential(x);
+    const auto g = expression::gradient(E, x);
+    const auto H = expression::gradient(g, x);
 
-    EXPECT_EQ(x.space(), expr::Space::Point);
-    EXPECT_EQ(v.space(), expr::Space::Tangent);
-    EXPECT_EQ(E.node()->space, expr::Space::Scalar);
-    EXPECT_EQ(expr::squaredNorm(g).node()->space, expr::Space::Scalar);
-    EXPECT_EQ(g.space(), expr::Space::Cotangent);      // a gradient is a linear form on tangents
-    EXPECT_EQ(H(v).space(), expr::Space::Cotangent);   // the Hessian maps tangents to cotangents
-    EXPECT_EQ(expr::retract(x, v).space(), expr::Space::Point);
+    EXPECT_EQ(x.space(), expression::Space::Point);
+    EXPECT_EQ(v.space(), expression::Space::Tangent);
+    EXPECT_EQ(E.node()->space, expression::Space::Scalar);
+    EXPECT_EQ(expression::squaredNorm(g).node()->space, expression::Space::Scalar);
+    EXPECT_EQ(g.space(), expression::Space::Cotangent);      // a gradient is a linear form on tangents
+    EXPECT_EQ(H(v).space(), expression::Space::Cotangent);   // the Hessian maps tangents to cotangents
+    EXPECT_EQ(expression::retract(x, v).space(), expression::Space::Point);
 }
 
 TEST_F(ExpressionBasics, IdenticalExpressionsAreTheSameNode)
 {
     // Nodes are hash-consed: building the same thing twice gives the same node. This is what
     // lets a derivative share the evaluation of the function it derives.
-    expr::Context ctx(mappingGraph);
-    const auto x = ctx.point("x");
-    EXPECT_EQ(ctx.point("x").node(), x.node());          // variables are identified by name
-    EXPECT_NE(ctx.point("other").node(), x.node());
+    expression::Context context(mappingGraph);
+    const auto x = context.point("x");
+    EXPECT_EQ(context.point("x").node(), x.node());          // variables are identified by name
+    EXPECT_NE(context.point("other").node(), x.node());
 
-    const auto g1 = expr::grad(ctx.potential(x), x);
-    const auto g2 = expr::grad(ctx.potential(x), x);
+    const auto g1 = expression::gradient(context.potential(x), x);
+    const auto g2 = expression::gradient(context.potential(x), x);
     EXPECT_EQ(g1.node(), g2.node());
 }
 
 TEST_F(ExpressionBasics, BuildersSimplifyTrivialExpressions)
 {
-    expr::Context ctx(mappingGraph);
-    const auto x = ctx.point();
-    const auto g = expr::grad(ctx.potential(x), x);
+    expression::Context context(mappingGraph);
+    const auto x = context.point();
+    const auto g = expression::gradient(context.potential(x), x);
 
     EXPECT_EQ((1 * g).node(), g.node());                   // scale by 1 is the identity
     EXPECT_EQ((2 * (3 * g)).node(), (6 * g).node());       // nested scales are merged
@@ -300,22 +300,22 @@ TEST_F(ExpressionBasics, BuildersSimplifyTrivialExpressions)
 
 TEST_F(ExpressionBasics, EvaluateTheEnergy)
 {
-    expr::Context ctx(mappingGraph);
-    const auto x = ctx.point();          // bound to vec_id::position
-    const auto E = ctx.potential(x);
+    expression::Context context(mappingGraph);
+    const auto x = context.point();          // bound to vec_id::position
+    const auto E = context.potential(x);
 
-    expr::Program program(ctx);
+    expression::Program program(context);
     EXPECT_NEAR(program.evaluate(E), energyAt(x0[0], x0[1]), 1e-12);
 }
 
 TEST_F(ExpressionBasics, AssignTheGradientToTheForceVector)
 {
-    expr::Context ctx(mappingGraph);
-    const auto x = ctx.point();
-    const auto f = ctx.cotangent("f");   // bound to vec_id::force
-    const auto g = expr::grad(ctx.potential(x), x);
+    expression::Context context(mappingGraph);
+    const auto x = context.point();
+    const auto f = context.cotangent("f");   // bound to vec_id::force
+    const auto g = expression::gradient(context.potential(x), x);
 
-    expr::Program program(ctx);
+    expression::Program program(context);
     program.assign(f, -g);               // forces are the opposite of the gradient
 
     for (int i = 0; i < 2; ++i)
@@ -324,11 +324,11 @@ TEST_F(ExpressionBasics, AssignTheGradientToTheForceVector)
 
 TEST_F(ExpressionBasics, ApplyTheHessianMatrixFree)
 {
-    expr::Context ctx(mappingGraph);
-    const auto x = ctx.point();
-    const auto H = expr::grad(expr::grad(ctx.potential(x), x), x); // lazy operator
+    expression::Context context(mappingGraph);
+    const auto x = context.point();
+    const auto H = expression::gradient(expression::gradient(context.potential(x), x), x); // lazy operator
 
-    expr::Program program(ctx);
+    expression::Program program(context);
     auto dx = mo->writeOnlyDx();
     (*dx)[0] = Deriv(1); (*dx)[1] = Deriv(-2);
     program.apply(H, core::vec_id::write_access::dx, core::vec_id::write_access::force);
@@ -339,11 +339,11 @@ TEST_F(ExpressionBasics, ApplyTheHessianMatrixFree)
 
 TEST_F(ExpressionBasics, SquaredNormOfAField)
 {
-    expr::Context ctx(mappingGraph);
-    const auto x = ctx.point();
-    const auto g = expr::grad(ctx.potential(x), x);
+    expression::Context context(mappingGraph);
+    const auto x = context.point();
+    const auto g = expression::gradient(context.potential(x), x);
 
-    expr::Program program(ctx);
+    expression::Program program(context);
     const SReal g0 = a * (x0[0] - p), g1 = a * (x0[1] - p);
     EXPECT_NEAR(program.squaredNorm(g), g0 * g0 + g1 * g1, 1e-12);
 }
@@ -354,12 +354,12 @@ TEST_F(ExpressionBasics, SquaredNormOfAField)
 
 TEST_F(ExpressionBasics, AssignToABoundVariableWritesTheScene)
 {
-    expr::Context ctx(mappingGraph);
-    const auto x = ctx.point();          // vec_id::position
-    const auto v = ctx.tangent();        // vec_id::velocity
+    expression::Context context(mappingGraph);
+    const auto x = context.point();          // vec_id::position
+    const auto v = context.tangent();        // vec_id::velocity
 
-    expr::Program program(ctx);
-    program.assign(x, expr::retract(x, v)); // x <- x + v
+    expression::Program program(context);
+    program.assign(x, expression::retract(x, v)); // x <- x + v
 
     for (int i = 0; i < 2; ++i)
         EXPECT_NEAR(position(i), x0[i] + v0[i], 1e-12);
@@ -367,28 +367,28 @@ TEST_F(ExpressionBasics, AssignToABoundVariableWritesTheScene)
 
 TEST_F(ExpressionBasics, AnOwnedVariableIsACopy)
 {
-    expr::Context ctx(mappingGraph);
-    const auto x = ctx.point();
-    const auto v = ctx.tangent();
-    const auto saved = ctx.newPoint("saved"); // storage owned by the Program
+    expression::Context context(mappingGraph);
+    const auto x = context.point();
+    const auto v = context.tangent();
+    const auto saved = context.newPoint("saved"); // storage owned by the Program
 
-    expr::Program program(ctx);
+    expression::Program program(context);
     program.assign(saved, x);                 // copy of the current positions
-    program.assign(x, expr::retract(x, v));   // the scene moves...
+    program.assign(x, expression::retract(x, v));   // the scene moves...
     for (int i = 0; i < 2; ++i)
         EXPECT_NEAR(position(i), x0[i] + v0[i], 1e-12);
 
     // ... the copy does not
-    EXPECT_NEAR(program.evaluate(ctx.potential(saved)), energyAt(x0[0], x0[1]), 1e-12);
-    EXPECT_NEAR(program.evaluate(ctx.potential(x)), energyAt(x0[0] + v0[0], x0[1] + v0[1]), 1e-12);
+    EXPECT_NEAR(program.evaluate(context.potential(saved)), energyAt(x0[0], x0[1]), 1e-12);
+    EXPECT_NEAR(program.evaluate(context.potential(x)), energyAt(x0[0] + v0[0], x0[1] + v0[1]), 1e-12);
 }
 
 TEST_F(ExpressionBasics, AnOwnedVariableStartsAtZero)
 {
-    expr::Context ctx(mappingGraph);
-    const auto t = ctx.newTangent("t");
+    expression::Context context(mappingGraph);
+    const auto t = context.newTangent("t");
 
-    expr::Program program(ctx);
+    expression::Program program(context);
     EXPECT_EQ(program.squaredNorm(t), 0);
 }
 
@@ -398,34 +398,34 @@ TEST_F(ExpressionBasics, AnOwnedVariableStartsAtZero)
 
 TEST_F(ExpressionBasics, StatementsRunTogetherComputeEachValueOnce)
 {
-    expr::Context ctx(mappingGraph);
-    const auto x = ctx.point();
-    const auto f = ctx.cotangent("f");
-    const auto g = expr::grad(ctx.potential(x), x);
+    expression::Context context(mappingGraph);
+    const auto x = context.point();
+    const auto f = context.cotangent("f");
+    const auto g = expression::gradient(context.potential(x), x);
 
-    expr::Program program(ctx);
+    expression::Program program(context);
     program.assign(f, -g);
     const auto callsForOne = program.numberOfComponentCalls(); // addForce of psi and of the mass
 
     // g is used by both statements: in one run, it is computed once
     const auto start = program.numberOfComponentCalls();
-    program.run({ expr::assign(f, -g), expr::evaluate(expr::squaredNorm(g)) });
+    program.run({ expression::assign(f, -g), expression::evaluate(expression::squaredNorm(g)) });
     EXPECT_EQ(program.numberOfComponentCalls() - start, callsForOne);
 
     const SReal g0 = a * (x0[0] - p), g1 = a * (x0[1] - p);
-    EXPECT_NEAR(program.value(expr::squaredNorm(g)), g0 * g0 + g1 * g1, 1e-12);
+    EXPECT_NEAR(program.value(expression::squaredNorm(g)), g0 * g0 + g1 * g1, 1e-12);
     EXPECT_NEAR(force(0), -g0, 1e-12);
 }
 
 TEST_F(ExpressionBasics, AValueIsComputedAgainAfterAnAssignmentOfItsInputs)
 {
-    expr::Context ctx(mappingGraph);
-    const auto x = ctx.point();
-    const auto v = ctx.tangent();
-    const auto E = ctx.potential(x);
+    expression::Context context(mappingGraph);
+    const auto x = context.point();
+    const auto v = context.tangent();
+    const auto E = context.potential(x);
 
-    expr::Program program(ctx);
-    program.run({ expr::evaluate(E), expr::assign(x, expr::retract(x, v)), expr::evaluate(E + E) });
+    expression::Program program(context);
+    program.run({ expression::evaluate(E), expression::assign(x, expression::retract(x, v)), expression::evaluate(E + E) });
     EXPECT_NEAR(program.value(E), energyAt(x0[0], x0[1]), 1e-12);
     EXPECT_NEAR(program.value(E + E), 2 * energyAt(x0[0] + v0[0], x0[1] + v0[1]), 1e-12);
 }
@@ -439,13 +439,13 @@ TEST_F(ExpressionBasics, PlansAreCompiledOnceAndKeepTheirVectors)
         mo->vAvail(core::ExecParams::defaultInstance(), id);
         return id.index;
     };
-    expr::Context ctx(mappingGraph);
-    const auto x = ctx.point();
-    const auto f = ctx.cotangent("f");
-    const auto g = expr::grad(ctx.potential(x), x);
+    expression::Context context(mappingGraph);
+    const auto x = context.point();
+    const auto f = context.cotangent("f");
+    const auto g = expression::gradient(context.potential(x), x);
 
-    expr::Program program(ctx);
-    const expr::Statements statements { expr::assign(f, -g) };
+    expression::Program program(context);
+    const expression::Statements statements { expression::assign(f, -g) };
     EXPECT_EQ(&program.plan(statements), &program.plan(statements));
 
     program.run(statements);
@@ -454,18 +454,18 @@ TEST_F(ExpressionBasics, PlansAreCompiledOnceAndKeepTheirVectors)
     EXPECT_EQ(nbVectors(), allocated);
 
     // the temporaries are shared with the other plans
-    program.run({ expr::assign(f, g) });
+    program.run({ expression::assign(f, g) });
     EXPECT_EQ(nbVectors(), allocated);
 }
 
 TEST_F(ExpressionBasics, ApplyingAnOperatorAgainReusesItsLinearization)
 {
-    expr::Context ctx(mappingGraph);
-    const auto x = ctx.point();
-    const auto v = ctx.tangent();
-    const auto H = expr::grad(expr::grad(ctx.potential(x), x), x);
+    expression::Context context(mappingGraph);
+    const auto x = context.point();
+    const auto v = context.tangent();
+    const auto H = expression::gradient(expression::gradient(context.potential(x), x), x);
 
-    expr::Program program(ctx);
+    expression::Program program(context);
     program.apply(H, core::vec_id::write_access::dx, core::vec_id::write_access::force);
     const auto first = program.numberOfComponentCalls();
     program.apply(H, core::vec_id::write_access::dx, core::vec_id::write_access::force);
@@ -473,7 +473,7 @@ TEST_F(ExpressionBasics, ApplyingAnOperatorAgainReusesItsLinearization)
     EXPECT_LT(second, first); // addForce (the linearization) is not called again
 
     // ... until the point changes
-    program.assign(x, expr::retract(x, v));
+    program.assign(x, expression::retract(x, v));
     const auto start = program.numberOfComponentCalls();
     program.apply(H, core::vec_id::write_access::dx, core::vec_id::write_access::force);
     EXPECT_GT(program.numberOfComponentCalls() - start, second);
@@ -481,15 +481,15 @@ TEST_F(ExpressionBasics, ApplyingAnOperatorAgainReusesItsLinearization)
 
 TEST_F(ExpressionBasics, ALinearizationCanBeDoneWithOtherStatements)
 {
-    expr::Context ctx(mappingGraph);
-    const auto x = ctx.point();
-    const auto f = ctx.cotangent("f");
-    const auto g = expr::grad(ctx.potential(x), x);
-    const auto H = expr::grad(g, x);
+    expression::Context context(mappingGraph);
+    const auto x = context.point();
+    const auto f = context.cotangent("f");
+    const auto g = expression::gradient(context.potential(x), x);
+    const auto H = expression::gradient(g, x);
 
     // the forces are computed for f, and they linearize the components for H at the same time
-    expr::Program program(ctx);
-    program.run({ expr::assign(f, -g), expr::linearize(H) });
+    expression::Program program(context);
+    program.run({ expression::assign(f, -g), expression::linearize(H) });
     const auto calls = program.numberOfComponentCalls();
     program.linearize(H); // already done
     EXPECT_EQ(program.numberOfComponentCalls(), calls);
@@ -501,14 +501,14 @@ TEST_F(ExpressionBasics, ALinearizationCanBeDoneWithOtherStatements)
 
 TEST_F(ExpressionBasics, DerivativeWithRespectToTheRate)
 {
-    expr::Context ctx(mappingGraph);
-    const auto x = ctx.point();
-    const auto v = ctx.tangent();
-    const auto f = ctx.cotangent("f");
-    const auto g = expr::grad(ctx.potential(x, v), x);  // a (x - p) + d v
-    const auto B = expr::grad(g, v);                     // d I
+    expression::Context context(mappingGraph);
+    const auto x = context.point();
+    const auto v = context.tangent();
+    const auto f = context.cotangent("f");
+    const auto g = expression::gradient(context.potential(x, v), x);  // a (x - p) + d v
+    const auto B = expression::gradient(g, v);                     // d I
 
-    expr::Program program(ctx);
+    expression::Program program(context);
     program.assign(f, g);
     for (int i = 0; i < 2; ++i)
         EXPECT_NEAR(force(i), a * (x0[i] - p) + d * v0[i], 1e-12);
@@ -520,14 +520,14 @@ TEST_F(ExpressionBasics, DerivativeWithRespectToTheRate)
 
 TEST_F(ExpressionBasics, LinearCombinationOfOperators)
 {
-    expr::Context ctx(mappingGraph);
-    const auto x = ctx.point();
-    const auto v = ctx.tangent();
-    const auto f = ctx.cotangent("f");
-    const auto H = expr::grad(expr::grad(ctx.potential(x), x), x); // a I
-    const auto M = ctx.metric(x);                                  // m I
+    expression::Context context(mappingGraph);
+    const auto x = context.point();
+    const auto v = context.tangent();
+    const auto f = context.cotangent("f");
+    const auto H = expression::gradient(expression::gradient(context.potential(x), x), x); // a I
+    const auto M = context.metric(x);                                  // m I
 
-    expr::Program program(ctx);
+    expression::Program program(context);
     program.assign(f, (2 * H + 3 * M)(v));
     for (int i = 0; i < 2; ++i)
         EXPECT_NEAR(force(i), (2 * a + 3 * m) * v0[i], 1e-12);
@@ -535,13 +535,13 @@ TEST_F(ExpressionBasics, LinearCombinationOfOperators)
 
 TEST_F(ExpressionBasics, TheMetric)
 {
-    expr::Context ctx(mappingGraph);
-    const auto x = ctx.point();
-    const auto v = ctx.tangent();
-    const auto f = ctx.cotangent("f");
-    const auto M = ctx.metric(x);
+    expression::Context context(mappingGraph);
+    const auto x = context.point();
+    const auto v = context.tangent();
+    const auto f = context.cotangent("f");
+    const auto M = context.metric(x);
 
-    expr::Program program(ctx);
+    expression::Program program(context);
     program.assign(f, M(v));                             // momentum M v
     for (int i = 0; i < 2; ++i)
         EXPECT_NEAR(force(i), m * v0[i], 1e-12);
@@ -551,17 +551,17 @@ TEST_F(ExpressionBasics, ChainRuleThroughASubstitution)
 {
     // E(x(v)) with x(v) = x0 + h v:  dE/dv = h g(x(v))
     constexpr SReal h = 0.1;
-    expr::Context ctx(mappingGraph);
-    const auto x = ctx.point();
-    const auto v = ctx.tangent();
-    const auto f = ctx.cotangent("f");
-    const auto start = ctx.newPoint("start");
+    expression::Context context(mappingGraph);
+    const auto x = context.point();
+    const auto v = context.tangent();
+    const auto f = context.cotangent("f");
+    const auto start = context.newPoint("start");
 
-    const auto xOfV = expr::retract(start, h * v);
-    const auto Ev = expr::substitute(ctx.potential(x), x, xOfV);   // a function of v only
-    const auto dEdv = expr::grad(Ev, v);
+    const auto xOfV = expression::retract(start, h * v);
+    const auto Ev = expression::substitute(context.potential(x), x, xOfV);   // a function of v only
+    const auto dEdv = expression::gradient(Ev, v);
 
-    expr::Program program(ctx);
+    expression::Program program(context);
     program.assign(start, x);
     program.assign(f, dEdv);
     for (int i = 0; i < 2; ++i)
@@ -570,17 +570,17 @@ TEST_F(ExpressionBasics, ChainRuleThroughASubstitution)
 
 TEST_F(ExpressionBasics, ForwardAndReverseModesAgree)
 {
-    expr::Context ctx(mappingGraph);
-    const auto x = ctx.point();
-    const auto v = ctx.tangent();
-    const auto g = expr::grad(ctx.potential(x), x);
+    expression::Context context(mappingGraph);
+    const auto x = context.point();
+    const auto v = context.tangent();
+    const auto g = expression::gradient(context.potential(x), x);
 
-    // jvp: (dg/dx) v (forward sweep) ; vjp: v^T (dg/dx) (reverse sweep). Equal: H is symmetric.
-    const auto forward = expr::jvp(g, x, v);
-    const auto reverse = expr::vjp(g, x, v);
-    const auto transposed = expr::transpose(expr::grad(g, x))(v);
+    // jacobianVectorProduct: (dg/dx) v (forward sweep) ; vectorJacobianProduct: v^T (dg/dx) (reverse sweep). Equal: H is symmetric.
+    const auto forward = expression::jacobianVectorProduct(g, x, v);
+    const auto reverse = expression::vectorJacobianProduct(g, x, v);
+    const auto transposed = expression::transpose(expression::gradient(g, x))(v);
 
-    expr::Program program(ctx);
+    expression::Program program(context);
     EXPECT_NEAR(program.squaredNorm(forward - reverse), 0, 1e-24);
     EXPECT_NEAR(program.squaredNorm(forward - transposed), 0, 1e-24);
     EXPECT_NEAR(program.squaredNorm(forward), a * a * (v0[0] * v0[0] + v0[1] * v0[1]), 1e-12);
@@ -588,17 +588,17 @@ TEST_F(ExpressionBasics, ForwardAndReverseModesAgree)
 
 TEST_F(ExpressionBasics, AMissingRuleThrowsUnlessNeglected)
 {
-    expr::Context ctx(mappingGraph);
-    const auto x = ctx.point();
-    const auto v = ctx.tangent();
-    const auto H = expr::grad(expr::grad(ctx.potential(x), x), x);
+    expression::Context context(mappingGraph);
+    const auto x = context.point();
+    const auto v = context.tangent();
+    const auto H = expression::gradient(expression::gradient(context.potential(x), x), x);
 
     // d(H v)/dx is a third derivative: the components do not provide it
-    EXPECT_THROW(expr::grad(H(v), x), expr::MissingRuleError);
+    EXPECT_THROW(expression::gradient(H(v), x), expression::MissingRuleError);
 
     // the caller can accept to neglect it, and gets the list of what was dropped
     sofa::type::vector<std::string> neglected;
-    const auto T = expr::grad(H(v), x, { expr::MissingRulePolicy::Neglect, &neglected });
+    const auto T = expression::gradient(H(v), x, { expression::MissingRulePolicy::Neglect, &neglected });
     EXPECT_TRUE(T.isZero());
     EXPECT_FALSE(neglected.empty());
 }
@@ -610,13 +610,13 @@ TEST_F(ExpressionBasics, AMissingRuleThrowsUnlessNeglected)
 TEST_F(ExpressionBasics, ProjectionRemovesTheFixedDirections)
 {
     addProjection();
-    expr::Context ctx(mappingGraph);
-    const auto x = ctx.point();
-    const auto f = ctx.cotangent("f");
-    const auto g = expr::grad(ctx.potential(x), x);
+    expression::Context context(mappingGraph);
+    const auto x = context.point();
+    const auto f = context.cotangent("f");
+    const auto g = expression::gradient(context.potential(x), x);
 
-    expr::Program program(ctx);
-    program.assign(f, ctx.project(g));
+    expression::Program program(context);
+    program.assign(f, context.project(g));
     EXPECT_NEAR(force(0), 0, 1e-12);                     // fixed dof
     EXPECT_NEAR(force(1), a * (x0[1] - p), 1e-12);
 }
@@ -627,18 +627,18 @@ TEST_F(ExpressionBasics, ProjectionRemovesTheFixedDirections)
 
 TEST_F(ExpressionBasics, TwoWaysToPrintAnExpression)
 {
-    expr::Context ctx(mappingGraph);
-    const auto x = ctx.point();
-    const auto f = ctx.cotangent("f");
-    const auto g = expr::grad(ctx.potential(x), x);
+    expression::Context context(mappingGraph);
+    const auto x = context.point();
+    const auto f = context.cotangent("f");
+    const auto g = expression::gradient(context.potential(x), x);
 
     // 1. formula: what is computed
-    EXPECT_EQ(expr::formula(g, "g"), "g = grad mass(x) + grad psi(x)\n");
+    EXPECT_EQ(expression::formula(g, "g"), "g = grad mass(x) + grad psi(x)\n");
 
     // 2. plan: how it is computed, i.e. the operations which are executed. Both forces are
     //    added directly into f, since f = -g is the sum of the forces.
-    expr::Program program(ctx);
-    EXPECT_EQ(expr::toString(program.plan({ expr::assign(f, -g) })),
+    expression::Program program(context);
+    EXPECT_EQ(expression::toString(program.plan({ expression::assign(f, -g) })),
         "f <- -(grad mass(x) + grad psi(x))\n"
         "    1. resetVec(zero_x)\n"
         "    2. resetVec(f)\n"
@@ -651,18 +651,18 @@ TEST_F(ExpressionBasics, TwoWaysToPrintAnExpression)
 
 TEST_F(ExpressionBasics, TasksAddingIntoTheSameVector)
 {
-    expr::Context ctx(mappingGraph);
-    const auto x = ctx.point();
-    const auto f = ctx.cotangent("f");
-    const auto g = expr::grad(ctx.potential(x), x);
+    expression::Context context(mappingGraph);
+    const auto x = context.point();
+    const auto f = context.cotangent("f");
+    const auto g = expression::gradient(context.potential(x), x);
 
-    expr::Program program(ctx);
-    const auto& plan = program.plan({ expr::assign(f, -g) });
+    expression::Program program(context);
+    const auto& plan = program.plan({ expression::assign(f, -g) });
 
     // both forces are added into f: the second addition waits for the first one, so that the
     // sum is computed in the same order as on one thread
-    const int massForce = positionOfTask(plan, expr::Task::Action::AddForce, "mass");
-    const int springForce = positionOfTask(plan, expr::Task::Action::AddForce, "psi");
+    const int massForce = positionOfTask(plan, expression::Task::Action::AddForce, "mass");
+    const int springForce = positionOfTask(plan, expression::Task::Action::AddForce, "psi");
     ASSERT_GE(massForce, 0);
     ASSERT_GE(springForce, 0);
     EXPECT_EQ(plan.tasks[massForce].output, plan.tasks[springForce].output);
@@ -671,20 +671,20 @@ TEST_F(ExpressionBasics, TasksAddingIntoTheSameVector)
 
 TEST_F(ExpressionBasics, TasksOfVariablesSharingAVector)
 {
-    expr::Context ctx(mappingGraph);
-    const auto velocity = ctx.tangent("velocity");
-    const auto v = ctx.tangent("v");  // bound to the same vector of the scene as velocity
-    const auto v0 = ctx.newTangent("v0");
-    const auto w = ctx.newTangent("w");
+    expression::Context context(mappingGraph);
+    const auto velocity = context.tangent("velocity");
+    const auto v = context.tangent("v");  // bound to the same vector of the scene as velocity
+    const auto v0 = context.newTangent("v0");
+    const auto w = context.newTangent("w");
 
-    expr::Program program(ctx);
-    const auto& plan = program.plan({ expr::assign(v0, velocity), expr::assign(v, 2 * w) });
+    expression::Program program(context);
+    const auto& plan = program.plan({ expression::assign(v0, velocity), expression::assign(v, 2 * w) });
 
     // v0 <- velocity, then v <- 2 w: two copies, and v is pushed to the mapped states
     ASSERT_EQ(plan.tasks.size(), 3u);
-    EXPECT_EQ(plan.tasks[0].action, expr::Task::Action::CombineVectors);
-    EXPECT_EQ(plan.tasks[1].action, expr::Task::Action::CombineVectors);
-    EXPECT_EQ(plan.tasks[2].action, expr::Task::Action::PropagateToMappedStates);
+    EXPECT_EQ(plan.tasks[0].action, expression::Task::Action::CombineVectors);
+    EXPECT_EQ(plan.tasks[1].action, expression::Task::Action::CombineVectors);
+    EXPECT_EQ(plan.tasks[2].action, expression::Task::Action::PropagateToMappedStates);
 
     // v is the vector of velocity: writing it waits for the copy of velocity into v0
     EXPECT_TRUE(waitsFor(plan, 1, 0));
@@ -695,23 +695,23 @@ TEST_F(ExpressionBasics, FormulaOfABackwardEulerStep)
 {
     // The residual of a backward Euler step and the Newton operator derived from it
     constexpr SReal h = 0.01;
-    expr::Context ctx(mappingGraph);
-    const auto x = ctx.point();
-    const auto v = ctx.tangent("v");
-    const auto x0 = ctx.newPoint("x0");
-    const auto v0 = ctx.newTangent("v0");
-    const auto g = expr::grad(ctx.potential(x, v), x);
-    const auto M = ctx.metric(x);
-    const auto R = expr::substitute((1 / h) * M(v - v0) + g, x, expr::retract(x0, h * v));
-    const auto A = expr::grad(R, v, { expr::MissingRulePolicy::Neglect, nullptr });
+    expression::Context context(mappingGraph);
+    const auto x = context.point();
+    const auto v = context.tangent("v");
+    const auto x0 = context.newPoint("x0");
+    const auto v0 = context.newTangent("v0");
+    const auto g = expression::gradient(context.potential(x, v), x);
+    const auto M = context.metric(x);
+    const auto R = expression::substitute((1 / h) * M(v - v0) + g, x, expression::retract(x0, h * v));
+    const auto A = expression::gradient(R, v, { expression::MissingRulePolicy::Neglect, nullptr });
 
-    EXPECT_EQ(expr::formula(R, "R"),
+    EXPECT_EQ(expression::formula(R, "R"),
         "R = grad mass(p1; v) + grad psi(p1; v) + 100*M_mass(p1) (v - v0)\n"
         "  where\n"
         "    p1 = x0 (+) 0.01*v\n");
     // the two derivatives of the gradient of each force field are collected: one call of
     // addDForce, with kFactor and bFactor, as in SOFA
-    EXPECT_EQ(expr::formula(A, "A"),
+    EXPECT_EQ(expression::formula(A, "A"),
         "A(dv) = (0.01*hess + d_r grad) mass(p1; v) dv + (0.01*hess + d_r grad) psi(p1; v) dv + 100*M_mass(p1) dv\n"
         "  where\n"
         "    p1 = x0 (+) 0.01*v\n");
@@ -719,32 +719,32 @@ TEST_F(ExpressionBasics, FormulaOfABackwardEulerStep)
 
 TEST_F(ExpressionBasics, LikeTermsAreCollected)
 {
-    expr::Context ctx(mappingGraph);
-    const auto x = ctx.point();
-    const auto v = ctx.tangent();
-    const auto dv = ctx.tangent("dv");
-    const auto g = expr::grad(ctx.potential(x, v), x);
-    const auto H = expr::grad(g, x);
-    const auto B = expr::grad(g, v);
-    const auto M = ctx.metric(x);
+    expression::Context context(mappingGraph);
+    const auto x = context.point();
+    const auto v = context.tangent();
+    const auto dv = context.tangent("dv");
+    const auto g = expression::gradient(context.potential(x, v), x);
+    const auto H = expression::gradient(g, x);
+    const auto B = expression::gradient(g, v);
+    const auto M = context.metric(x);
 
     // same term: a n + b n = (a + b) n
-    EXPECT_EQ(expr::formula(0.5 * M(dv) + M(dv), "u"), "u = 1.5*M_mass(x) dv\n");
-    EXPECT_EQ(expr::formula(M(dv) - M(dv), "u"), "u = 0\n");
+    EXPECT_EQ(expression::formula(0.5 * M(dv) + M(dv), "u"), "u = 1.5*M_mass(x) dv\n");
+    EXPECT_EQ(expression::formula(M(dv) - M(dv), "u"), "u = 0\n");
 
     // derivatives of the same gradient in the same direction: one call of addDForce
-    EXPECT_EQ(expr::formula(0.1 * H(dv) + B(dv) + 0.02 * H(dv), "u"),
+    EXPECT_EQ(expression::formula(0.1 * H(dv) + B(dv) + 0.02 * H(dv), "u"),
         "u = (0.12*hess + d_r grad) mass(x; r) dv + (0.12*hess + d_r grad) psi(x; r) dv\n");
 
     // a nested sum with a term in common is expanded (here, as far as needed), otherwise it is kept
-    EXPECT_EQ(expr::formula(0.1 * (H(dv) + M(dv)) + M(dv), "u"),
+    EXPECT_EQ(expression::formula(0.1 * (H(dv) + M(dv)) + M(dv), "u"),
         "u = 0.1*(hess mass(x; r) dv + hess psi(x; r) dv) + 1.1*M_mass(x) dv\n");
-    EXPECT_EQ(expr::formula(0.1 * (H(dv) + M(dv)) + B(v), "u"),
+    EXPECT_EQ(expression::formula(0.1 * (H(dv) + M(dv)) + B(v), "u"),
         "u = 0.1*(M_mass(x) dv + hess mass(x; r) dv + hess psi(x; r) dv) + d_r grad mass(x; r) r + d_r grad psi(x; r) r\n");
 
     // fewer calls: the operator of a backward Euler step with Rayleigh damping calls each component once
     const auto A = 100 * M + 0.1 * M + B + 0.01 * H + 0.1 * H;
-    expr::Program program(ctx);
+    expression::Program program(context);
     program.apply(A, core::vec_id::write_access::dx, core::vec_id::write_access::force);
     const auto calls = program.numberOfComponentCalls();
     program.apply(A, core::vec_id::write_access::dx, core::vec_id::write_access::force);
@@ -757,40 +757,40 @@ TEST_F(ExpressionBasics, LikeTermsAreCollected)
 
 TEST_F(ExpressionBasics, DotPairsACotangentAndATangent)
 {
-    expr::Context ctx(mappingGraph);
-    const auto x = ctx.point();
-    const auto v = ctx.tangent("v");
-    const auto g = expr::grad(ctx.potential(x), x);
+    expression::Context context(mappingGraph);
+    const auto x = context.point();
+    const auto v = context.tangent("v");
+    const auto g = expression::gradient(context.potential(x), x);
 
     // the work of g along v: sum_i g_i v_i
-    expr::Program program(ctx);
+    expression::Program program(context);
     const SReal expected = a * (x0[0] - p) * v0[0] + a * (x0[1] - p) * v0[1];
-    EXPECT_NEAR(program.evaluate(expr::dot(g, v)), expected, 1e-12);
-    EXPECT_NEAR(program.evaluate(expr::dot(v, g)), expected, 1e-12); // the order does not matter
-    EXPECT_EQ(expr::formula(expr::dot(g, 2 * v), "w"), "w = 2*<grad mass(x) + grad psi(x), v>\n");
+    EXPECT_NEAR(program.evaluate(expression::dot(g, v)), expected, 1e-12);
+    EXPECT_NEAR(program.evaluate(expression::dot(v, g)), expected, 1e-12); // the order does not matter
+    EXPECT_EQ(expression::formula(expression::dot(g, 2 * v), "w"), "w = 2*<grad mass(x) + grad psi(x), v>\n");
 
     // two tangents (or two cotangents) cannot be paired without a metric
-    EXPECT_THROW(expr::dot(v, v), std::invalid_argument);
-    EXPECT_THROW(expr::dot(g, g), std::invalid_argument);
+    EXPECT_THROW(expression::dot(v, v), std::invalid_argument);
+    EXPECT_THROW(expression::dot(g, g), std::invalid_argument);
 }
 
 TEST_F(ExpressionBasics, DerivativesOfADotProduct)
 {
-    expr::Context ctx(mappingGraph);
-    const auto x = ctx.point();
-    const auto v = ctx.tangent("v");
-    const auto f = ctx.cotangent("f");
-    const auto E = ctx.potential(x);
-    const auto g = expr::grad(E, x);
+    expression::Context context(mappingGraph);
+    const auto x = context.point();
+    const auto v = context.tangent("v");
+    const auto f = context.cotangent("f");
+    const auto E = context.potential(x);
+    const auto g = expression::gradient(E, x);
 
-    expr::Program program(ctx);
+    expression::Program program(context);
 
     // reverse mode: grad <g(x), v> = H v, a Hessian-vector product (H = a I)
-    program.assign(f, expr::grad(expr::dot(g, v), x));
+    program.assign(f, expression::gradient(expression::dot(g, v), x));
     for (int i = 0; i < 2; ++i) EXPECT_NEAR(force(i), a * v0[i], 1e-12);
 
     // a quadratic form: grad 1/2 <M v, v> = M v
-    program.assign(f, expr::grad(0.5 * expr::dot(ctx.metric(x)(v), v), v));
+    program.assign(f, expression::gradient(0.5 * expression::dot(context.metric(x)(v), v), v));
     for (int i = 0; i < 2; ++i) EXPECT_NEAR(force(i), m * v0[i], 1e-12);
 }
 
@@ -799,31 +799,31 @@ TEST_F(ExpressionBasics, GradientOfAnIncrementalPotential)
     // Backward Euler as a minimization: Phi(v) = 1/2 <M (v - v0), v - v0> + E(x0 (+) h v).
     // Its gradient is h R(v), with R the residual of backward Euler, and its Hessian M + h^2 H.
     constexpr SReal h = 0.1;
-    expr::Context ctx(mappingGraph);
-    const auto x = ctx.point();
-    const auto v = ctx.tangent("v");
-    const auto x0v = ctx.newPoint("x0");
-    const auto v0v = ctx.newTangent("v0");
-    const auto f = ctx.cotangent("f");
-    const auto M = ctx.metric(x);
-    const auto Phi = expr::substitute(0.5 * expr::dot(M(v - v0v), v - v0v) + ctx.potential(x), x,
-                                      expr::retract(x0v, h * v));
-    const expr::DiffOptions neglect { expr::MissingRulePolicy::Neglect, nullptr }; // dM/dx
-    const auto G = expr::grad(Phi, v, neglect);
-    const auto A = expr::grad(G, v, neglect);
+    expression::Context context(mappingGraph);
+    const auto x = context.point();
+    const auto v = context.tangent("v");
+    const auto x0v = context.newPoint("x0");
+    const auto v0v = context.newTangent("v0");
+    const auto f = context.cotangent("f");
+    const auto M = context.metric(x);
+    const auto Phi = expression::substitute(0.5 * expression::dot(M(v - v0v), v - v0v) + context.potential(x), x,
+                                      expression::retract(x0v, h * v));
+    const expression::DifferentiationOptions neglect { expression::MissingRulePolicy::Neglect, nullptr }; // dM/dx
+    const auto G = expression::gradient(Phi, v, neglect);
+    const auto A = expression::gradient(G, v, neglect);
 
-    EXPECT_EQ(expr::formula(G, "G"),
+    EXPECT_EQ(expression::formula(G, "G"),
         "G = M_mass(p1) (v - v0) + 0.1*(grad mass(p1) + grad psi(p1))\n"
         "  where\n"
         "    p1 = x0 (+) 0.1*v\n");
-    EXPECT_EQ(expr::formula(A, "A"),            // symmetric by construction
+    EXPECT_EQ(expression::formula(A, "A"),            // symmetric by construction
         "A(dv) = M_mass(p1) dv + 0.01*(hess mass(p1) dv + hess psi(p1) dv)\n"
         "  where\n"
         "    p1 = x0 (+) 0.1*v\n");
 
     // with x0 = 0 and v0 = 0 (owned variables, not assigned): G = M v + h g(h v)
-    expr::Program program(ctx);
-    program.run({ expr::assign(f, G) });
+    expression::Program program(context);
+    program.run({ expression::assign(f, G) });
     for (int i = 0; i < 2; ++i) EXPECT_NEAR(force(i), m * v0[i] + h * a * (h * v0[i] - p), 1e-12);
 }
 

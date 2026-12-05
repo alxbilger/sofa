@@ -107,6 +107,12 @@ private:
         sofa::type::vector<core::MultiVecCoordId> positionVectors;  ///< of each vector of the plan, at this run
         sofa::type::vector<core::MultiVecDerivId> derivativeVectors;
         sofa::type::vector<SReal> scalars;
+
+        /// Is the vector (an index in plan.vectors, -1 for none) defined on the state?
+        [[nodiscard]] bool isOnState(int vector, core::behavior::BaseMechanicalState* state) const;
+
+        /// The vector on one state; null if the vector is not on this state.
+        [[nodiscard]] core::VecId vectorOnState(int vector, core::behavior::BaseMechanicalState* state) const;
     };
 
     /// The plan applying an operator: output <- operator(seed)

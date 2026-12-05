@@ -29,9 +29,9 @@
  * @file Differentiation.h
  * @brief Symbolic differentiation: expression -> expression. Nothing is evaluated.
  *
- * Both sweeps are generic: they only walk the DAG and call jvpRule / vjpRule. Sub-expressions
+ * Both sweeps are generic: they only walk the graph and call forwardRule / reverseRule (impl/Rules.h). Sub-expressions
  * which do not depend on the differentiation variable are not differentiated (pruning), which
- * is how grad(g, r) only keeps rate-dependent terms.
+ * is how gradient(g, r) only keeps rate-dependent terms.
  */
 namespace sofa::simulation::expression
 {
@@ -40,10 +40,11 @@ namespace sofa::simulation::expression
 enum class MissingRulePolicy
 {
     Throw,   ///< throw MissingRuleError (default: never silently wrong)
-    Neglect  ///< treat the term as zero, and report it in DiffOptions::neglectedTerms
+    Neglect  ///< treat the term as zero, and report it in DifferentiationOptions::neglectedTerms
 };
 
-struct SOFA_SIMULATION_EXPRESSION_API DiffOptions
+/// How to differentiate.
+struct SOFA_SIMULATION_EXPRESSION_API DifferentiationOptions
 {
     MissingRulePolicy missingRulePolicy { MissingRulePolicy::Throw };
 
@@ -59,25 +60,31 @@ public:
 
 /**
  * @brief Gradient of a scalar expression (reverse mode, seed 1).
- * @param wrt a Variable
- * @return cotangent field on the states of @p wrt
+ * @param variable the variable of differentiation
+ * @return a cotangent field on the states of @p variable
  */
-SOFA_SIMULATION_EXPRESSION_API Field grad(const Scalar& s, const Field& wrt, const DiffOptions& options = {});
+SOFA_SIMULATION_EXPRESSION_API Field gradient(const Scalar& scalar, const Field& variable,
+                                              const DifferentiationOptions& options = {});
 
 /**
- * @brief Jacobian of a field expression, as a lazy linear operator (forward mode).
- * @param wrt a Variable
- * @return the operator dt -> (d f / d wrt) dt
+ * @brief Jacobian of a field expression, as a linear operator (forward mode). The Jacobian of a
+ * gradient is a Hessian.
+ * @param variable the variable of differentiation
+ * @return the operator t -> (d field / d variable) t
  */
-SOFA_SIMULATION_EXPRESSION_API LinearOperator grad(const Field& f, const Field& wrt, const DiffOptions& options = {});
+SOFA_SIMULATION_EXPRESSION_API LinearOperator gradient(const Field& field, const Field& variable,
+                                                       const DifferentiationOptions& options = {});
 
-/// Jacobian-vector product (d f / d wrt) t (forward mode).
-SOFA_SIMULATION_EXPRESSION_API Field jvp(const Field& f, const Field& wrt, const Field& t, const DiffOptions& options = {});
+/// (d field / d variable) t, in forward mode.
+SOFA_SIMULATION_EXPRESSION_API Field jacobianVectorProduct(const Field& field, const Field& variable, const Field& tangent,
+                                                           const DifferentiationOptions& options = {});
 
-/// Vector-Jacobian product c^T (d f / d wrt) (reverse mode).
-SOFA_SIMULATION_EXPRESSION_API Field vjp(const Field& f, const Field& wrt, const Field& c, const DiffOptions& options = {});
+/// c^T (d field / d variable), in reverse mode.
+SOFA_SIMULATION_EXPRESSION_API Field vectorJacobianProduct(const Field& field, const Field& variable, const Field& cotangent,
+                                                           const DifferentiationOptions& options = {});
 
-/// Adjoint of a linear operator. The seed of the result is a fresh variable.
-SOFA_SIMULATION_EXPRESSION_API LinearOperator transpose(const LinearOperator& linearOperator, const DiffOptions& options = {});
+/// The adjoint of a linear operator. The seed of the result is a new variable.
+SOFA_SIMULATION_EXPRESSION_API LinearOperator transpose(const LinearOperator& linearOperator,
+                                                        const DifferentiationOptions& options = {});
 
 }  // namespace sofa::simulation::expression

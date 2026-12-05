@@ -48,8 +48,8 @@ using Statements = sofa::type::vector<Statement>;
 /// variable <- value. The variable must have been created by the Context.
 SOFA_SIMULATION_EXPRESSION_API Statement assign(const Field& variable, const Field& value);
 
-/// Computes s. Read its value with Program::value.
-SOFA_SIMULATION_EXPRESSION_API Statement evaluate(const Scalar& s);
+/// Computes the scalar. Read its value with Program::value.
+SOFA_SIMULATION_EXPRESSION_API Statement evaluate(const Scalar& scalar);
 
 /**
  * @brief Prepares the application of an operator: calls the components at the point where the

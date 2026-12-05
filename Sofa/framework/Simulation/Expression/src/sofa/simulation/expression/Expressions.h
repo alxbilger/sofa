@@ -27,7 +27,7 @@
  * evaluation and the solution of linear systems. See README.md in this directory.
  *
  * 1. Expression.h, Context.h: build expressions (graphs of component calls). Nothing is computed.
- * 2. Differentiation.h: derive expressions from expressions (grad, jvp, vjp).
+ * 2. Differentiation.h: derive expressions from expressions (gradient, jacobianVectorProduct, vectorJacobianProduct).
  * 3. Statement.h, Program.h: statements, compiled into a plan of component calls, and run.
  * 4. LinearSystem.h: solve A u = b with any SOFA LinearSolver, A being an operator.
  * 5. inspection/: print what is computed (formula) and how (the plan, its tasks).
@@ -36,16 +36,16 @@
  * meant to be included by users.
  *
  * @code
- * expression::Context ctx(mappingGraph);
- * auto x = ctx.point();                       // bound to vec_id::position
- * auto f = ctx.cotangent("f");                // bound to vec_id::force
- * auto g = expression::grad(ctx.potential(x), x); // nothing is computed
- * auto H = expression::grad(g, x);            // an operator (the stiffness is -H)
+ * expression::Context context(mappingGraph);
+ * auto x = context.point();                       // bound to vec_id::position
+ * auto f = context.cotangent("f");                // bound to vec_id::force
+ * auto g = expression::gradient(context.potential(x), x); // nothing is computed
+ * auto H = expression::gradient(g, x);            // an operator (the stiffness is -H)
  *
- * expression::Program program(ctx);
+ * expression::Program program(context);
  * program.assign(f, -g);                      // compiled once, then run: maps, gradients, pullbacks
  *
- * auto b = ctx.newCotangent("b"), dx = ctx.newTangent("dx");
+ * auto b = context.newCotangent("b"), dx = context.newTangent("dx");
  * program.run({ expression::assign(b, -g), expression::linearize(H) });
  * expression::LinearSystem system(program, H, linearSolver);
  * system.assemble();                          // whatever the solver: assembled or matrix-free

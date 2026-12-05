@@ -35,11 +35,11 @@ namespace sofa::simulation::expression
  * Handles: what users manipulate. Cheap to copy; they keep their Graph alive.
  *****************************************************************************************/
 
-class SOFA_SIMULATION_EXPRESSION_API Expr
+class SOFA_SIMULATION_EXPRESSION_API Expression
 {
 public:
-    Expr() = default;
-    Expr(std::shared_ptr<Graph> graph, NodePtr node) : m_graph(std::move(graph)), m_node(std::move(node)) {}
+    Expression() = default;
+    Expression(std::shared_ptr<Graph> graph, NodePtr node) : m_graph(std::move(graph)), m_node(std::move(node)) {}
 
     [[nodiscard]] const NodePtr& node() const { return m_node; }
     [[nodiscard]] const std::shared_ptr<Graph>& graph() const { return m_graph; }
@@ -51,17 +51,17 @@ protected:
 };
 
 /// A real number, e.g. an energy.
-class SOFA_SIMULATION_EXPRESSION_API Scalar : public Expr
+class SOFA_SIMULATION_EXPRESSION_API Scalar : public Expression
 {
 public:
-    using Expr::Expr;
+    using Expression::Expression;
 };
 
 /// A point, tangent or cotangent field: one vector per state.
-class SOFA_SIMULATION_EXPRESSION_API Field : public Expr
+class SOFA_SIMULATION_EXPRESSION_API Field : public Expression
 {
 public:
-    using Expr::Expr;
+    using Expression::Expression;
     [[nodiscard]] Space space() const { return m_node->space; }
 };
 
@@ -81,8 +81,8 @@ public:
     [[nodiscard]] const std::shared_ptr<Graph>& graph() const { return m_graph; }
     [[nodiscard]] bool isZero() const { return m_output == nullptr || m_output->isZero(); }
 
-    /// The operator applied to @p t.
-    [[nodiscard]] Field operator()(const Field& t) const;
+    /// The operator applied to @p tangent.
+    [[nodiscard]] Field operator()(const Field& tangent) const;
 
 private:
     std::shared_ptr<Graph> m_graph;
@@ -90,35 +90,38 @@ private:
     NodePtr m_output;
 };
 
-SOFA_SIMULATION_EXPRESSION_API Scalar operator+(const Scalar& a, const Scalar& b);
-SOFA_SIMULATION_EXPRESSION_API Scalar operator*(SReal a, const Scalar& s);
-SOFA_SIMULATION_EXPRESSION_API Field operator+(const Field& a, const Field& b);
-SOFA_SIMULATION_EXPRESSION_API Field operator-(const Field& a, const Field& b);
-SOFA_SIMULATION_EXPRESSION_API Field operator-(const Field& a);
-SOFA_SIMULATION_EXPRESSION_API Field operator*(SReal a, const Field& f);
-SOFA_SIMULATION_EXPRESSION_API LinearOperator operator+(const LinearOperator& a, const LinearOperator& b);
-SOFA_SIMULATION_EXPRESSION_API LinearOperator operator-(const LinearOperator& a, const LinearOperator& b);
-SOFA_SIMULATION_EXPRESSION_API LinearOperator operator-(const LinearOperator& a);
-SOFA_SIMULATION_EXPRESSION_API LinearOperator operator*(SReal a, const LinearOperator& linearOperator);
+SOFA_SIMULATION_EXPRESSION_API Scalar operator+(const Scalar& first, const Scalar& second);
+SOFA_SIMULATION_EXPRESSION_API Scalar operator*(SReal factor, const Scalar& scalar);
 
-/// The point x moved along the tangent t: x (+) t.
-SOFA_SIMULATION_EXPRESSION_API Field retract(const Field& x, const Field& t);
+SOFA_SIMULATION_EXPRESSION_API Field operator+(const Field& first, const Field& second);
+SOFA_SIMULATION_EXPRESSION_API Field operator-(const Field& first, const Field& second);
+SOFA_SIMULATION_EXPRESSION_API Field operator-(const Field& field);
+SOFA_SIMULATION_EXPRESSION_API Field operator*(SReal factor, const Field& field);
+
+SOFA_SIMULATION_EXPRESSION_API LinearOperator operator+(const LinearOperator& first, const LinearOperator& second);
+SOFA_SIMULATION_EXPRESSION_API LinearOperator operator-(const LinearOperator& first, const LinearOperator& second);
+SOFA_SIMULATION_EXPRESSION_API LinearOperator operator-(const LinearOperator& linearOperator);
+SOFA_SIMULATION_EXPRESSION_API LinearOperator operator*(SReal factor, const LinearOperator& linearOperator);
+
+/// The point moved along the tangent: x (+) t.
+SOFA_SIMULATION_EXPRESSION_API Field retract(const Field& point, const Field& tangent);
 
 /// |u|^2, for a tangent or a cotangent field.
-SOFA_SIMULATION_EXPRESSION_API Scalar squaredNorm(const Field& u);
+SOFA_SIMULATION_EXPRESSION_API Scalar squaredNorm(const Field& field);
 
 /// <c, t>: a cotangent applied to a tangent, e.g. a force and a displacement give a work. The
 /// order of the arguments does not matter.
-SOFA_SIMULATION_EXPRESSION_API Scalar dot(const Field& c, const Field& t);
+SOFA_SIMULATION_EXPRESSION_API Scalar dot(const Field& cotangent, const Field& tangent);
 
 /**
- * @brief @p e in which the sub-expression @p what is replaced by @p by.
+ * @brief @p expression in which the sub-expression @p replaced is replaced by @p replacement.
  *
  * Typical use: write an expression at a point x, then make x a function of another variable
  * (x = x0 (+) h v), so that differentiating with respect to v follows the dependency.
  */
-SOFA_SIMULATION_EXPRESSION_API Field substitute(const Field& e, const Field& what, const Field& by);
-SOFA_SIMULATION_EXPRESSION_API Scalar substitute(const Scalar& e, const Field& what, const Field& by);
-SOFA_SIMULATION_EXPRESSION_API LinearOperator substitute(const LinearOperator& linearOperator, const Field& what, const Field& by);
+SOFA_SIMULATION_EXPRESSION_API Field substitute(const Field& expression, const Field& replaced, const Field& replacement);
+SOFA_SIMULATION_EXPRESSION_API Scalar substitute(const Scalar& expression, const Field& replaced, const Field& replacement);
+SOFA_SIMULATION_EXPRESSION_API LinearOperator substitute(const LinearOperator& linearOperator, const Field& replaced,
+                                                         const Field& replacement);
 
 }  // namespace sofa::simulation::expression

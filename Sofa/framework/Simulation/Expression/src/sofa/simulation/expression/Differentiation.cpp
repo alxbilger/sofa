@@ -32,155 +32,186 @@ namespace sofa::simulation::expression
 namespace
 {
 
-void checkIsVariable(const Field& wrt)
+void checkIsAVariable(const Field& variable)
 {
-    if (wrt.isNull() || wrt.node()->operation != Operation::Variable)
+    if (variable.isNull() || variable.node()->operation != Operation::Variable)
     {
-        throw std::invalid_argument("expression: differentiation is only supported with respect to a Variable");
+        throw std::invalid_argument("expression: differentiation is only supported with respect to a variable");
     }
 }
 
-std::unordered_set<const Node*> nodesDependingOn(const type::vector<const Node*>& order, const Node* wrt)
+/// The nodes (in topological order) which depend on the variable, and the variable itself.
+std::unordered_set<const Node*> nodesDependingOn(const type::vector<const Node*>& topologicalOrder, const Node* variable)
 {
-    std::unordered_set<const Node*> depends;
-    for (const Node* n : order)
+    std::unordered_set<const Node*> depending { variable };
+
+    for (const Node* node : topologicalOrder)
     {
-        if (n == wrt)
+        for (const auto& input : node->inputs)
         {
-            depends.insert(n);
-            continue;
-        }
-        for (const auto& in : n->inputs)
-        {
-            if (depends.contains(in.get()))
+            if (depending.contains(input.get()))
             {
-                depends.insert(n);
+                depending.insert(node);
                 break;
             }
         }
     }
-    return depends;
+    return depending;
 }
 
-/// Forward sweep: tangent of @p root when @p wrt moves along @p tangent. nullptr means zero.
-NodePtr forwardSweep(Graph& g, const NodePtr& root, const Node* wrt, const NodePtr& tangent, const DiffOptions& options)
+/**
+ * Forward sweep: the tangent of @p root when @p variable moves along @p tangent. nullptr means zero.
+ * The nodes are visited from the inputs to the root; each one gets its tangent from the tangents
+ * of its inputs (forwardRule). The nodes which do not depend on the variable are skipped.
+ */
+NodePtr forwardSweep(Graph& graph, const NodePtr& root, const Node* variable, const NodePtr& tangent,
+                     const DifferentiationOptions& options)
 {
-    const auto order = topologicalOrder({root}, false);
-    std::unordered_map<const Node*, NodePtr> tangents;
-    tangents[wrt] = tangent;
+    std::unordered_map<const Node*, NodePtr> tangentOf { { variable, tangent } };
 
-    for (const Node* n : order)
+    for (const Node* node : topologicalOrder({ root }, false))
     {
-        if (n == wrt) continue;
-
-        type::vector<NodePtr> dInputs;
-        bool any = false;
-        for (const auto& in : n->inputs)
+        if (node == variable)
         {
-            const auto it = tangents.find(in.get());
-            dInputs.push_back(it != tangents.end() ? it->second : nullptr);
-            any |= dInputs.back() != nullptr;
+            continue;
         }
-        if (!any) continue; // independent of wrt: pruned
 
-        if (auto d = jvpRule(g, *n, dInputs, options))
+        type::vector<NodePtr> inputTangents;
+        bool anInputMoves = false;
+        for (const auto& input : node->inputs)
         {
-            tangents[n] = d;
+            const auto known = tangentOf.find(input.get());
+            inputTangents.push_back(known != tangentOf.end() ? known->second : nullptr);
+            anInputMoves = anInputMoves || inputTangents.back() != nullptr;
+        }
+
+        if (!anInputMoves)
+        {
+            continue;
+        }
+
+        if (NodePtr nodeTangent = forwardRule(graph, *node, inputTangents, options))
+        {
+            tangentOf[node] = nodeTangent;
         }
     }
 
-    const auto it = tangents.find(root.get());
-    return it != tangents.end() ? it->second : nullptr;
+    const auto rootTangent = tangentOf.find(root.get());
+    return rootTangent != tangentOf.end() ? rootTangent->second : nullptr;
 }
 
-/// Reverse sweep: cotangent on @p wrt of the output cotangent @p seed placed on @p root.
-NodePtr reverseSweep(Graph& g, const NodePtr& root, const NodePtr& wrt, const NodePtr& seed, const DiffOptions& options)
+/**
+ * Reverse sweep: the cotangent on @p variable of the cotangent @p seed placed on @p root.
+ * The nodes are visited from the root to the inputs; each one sums the contributions it received,
+ * and gives a contribution to each of its inputs (reverseRule). Only the nodes depending on the
+ * variable are visited.
+ */
+NodePtr reverseSweep(Graph& graph, const NodePtr& root, const NodePtr& variable, const NodePtr& seed,
+                     const DifferentiationOptions& options)
 {
-    const auto order = topologicalOrder({root}, false);
-    const auto depends = nodesDependingOn(order, wrt.get());
+    const auto order = topologicalOrder({ root }, false);
+    const auto dependingOnTheVariable = nodesDependingOn(order, variable.get());
 
-    std::unordered_map<const Node*, type::vector<NodePtr>> contributions;
-    contributions[root.get()].push_back(seed);
+    std::unordered_map<const Node*, type::vector<NodePtr>> contributionsTo;
+    contributionsTo[root.get()].push_back(seed);
 
-    for (auto it = order.rbegin(); it != order.rend(); ++it)
+    for (auto reverse = order.rbegin(); reverse != order.rend(); ++reverse)
     {
-        const Node* n = *it;
-        if (n == wrt.get() || !depends.contains(n)) continue;
-
-        const auto found = contributions.find(n);
-        if (found == contributions.end()) continue;
-        const NodePtr ct = g.sum(found->second);
-
-        const auto perInput = vjpRule(g, *n, ct);
-        for (std::size_t i = 0; i < n->inputs.size(); ++i)
+        const Node* node = *reverse;
+        if (node == variable.get() || !dependingOnTheVariable.contains(node))
         {
-            const Node* input = n->inputs[i].get();
-            if (!depends.contains(input)) continue; // pruned
+            continue;
+        }
 
-            if (perInput[i].missing)
+        const auto received = contributionsTo.find(node);
+        if (received == contributionsTo.end())
+        {
+            continue;
+        }
+
+        const NodePtr nodeCotangent = graph.sum(received->second);
+        const auto contributions = reverseRule(graph, *node, nodeCotangent);
+
+        for (std::size_t position = 0; position < node->inputs.size(); ++position)
+        {
+            const Node* input = node->inputs[position].get();
+            if (!dependingOnTheVariable.contains(input))
             {
-                handleMissingRule(*n, perInput[i].missing, options);
                 continue;
             }
-            if (perInput[i].value && !perInput[i].value->isZero())
+
+            if (contributions[position].missing)
             {
-                contributions[input].push_back(perInput[i].value);
+                handleMissingRule(*node, contributions[position].missing, options);
+                continue;
+            }
+
+            const NodePtr& contribution = contributions[position].value;
+            if (contribution && !contribution->isZero())
+            {
+                contributionsTo[input].push_back(contribution);
             }
         }
     }
 
-    // the result is dual to wrt, and always covers its states (zero where nothing contributes)
-    const Space dual = wrt->space == Space::Cotangent ? Space::Tangent : Space::Cotangent;
-    type::vector<NodePtr> terms = { g.zero(dual, wrt->states) };
-    if (const auto it = contributions.find(wrt.get()); it != contributions.end())
+    // the result is dual to the variable, and always covers its states (zero where nothing contributes)
+    const Space dualSpace = variable->space == Space::Cotangent ? Space::Tangent : Space::Cotangent;
+    type::vector<NodePtr> terms { graph.zero(dualSpace, variable->states) };
+
+    const auto toTheVariable = contributionsTo.find(variable.get());
+    if (toTheVariable != contributionsTo.end())
     {
-        terms.insert(terms.end(), it->second.begin(), it->second.end());
+        terms.insert(terms.end(), toTheVariable->second.begin(), toTheVariable->second.end());
     }
-    return g.sum(terms);
+    return graph.sum(terms);
 }
 
 }  // namespace
 
-Field grad(const Scalar& s, const Field& wrt, const DiffOptions& options)
+
+Field gradient(const Scalar& scalar, const Field& variable, const DifferentiationOptions& options)
 {
-    checkIsVariable(wrt);
-    auto& g = *s.graph();
-    return { s.graph(), reverseSweep(g, s.node(), wrt.node(), g.constant(1), options) };
+    checkIsAVariable(variable);
+    Graph& graph = *scalar.graph();
+    return { scalar.graph(), reverseSweep(graph, scalar.node(), variable.node(), graph.constant(1), options) };
 }
 
-LinearOperator grad(const Field& f, const Field& wrt, const DiffOptions& options)
+LinearOperator gradient(const Field& field, const Field& variable, const DifferentiationOptions& options)
 {
-    checkIsVariable(wrt);
-    auto& g = *f.graph();
-    const auto seed = g.freshVariable(tangentSpaceOf(wrt.space()), wrt.node()->states, "d" + wrt.node()->name);
-    return { f.graph(), seed, forwardSweep(g, f.node(), wrt.node().get(), seed, options) };
+    checkIsAVariable(variable);
+    Graph& graph = *field.graph();
+    const NodePtr seed = graph.freshVariable(tangentSpaceOf(variable.space()), variable.node()->states, "d" + variable.node()->name);
+    return { field.graph(), seed, forwardSweep(graph, field.node(), variable.node().get(), seed, options) };
 }
 
-Field jvp(const Field& f, const Field& wrt, const Field& t, const DiffOptions& options)
+Field jacobianVectorProduct(const Field& field, const Field& variable, const Field& tangent, const DifferentiationOptions& options)
 {
-    checkIsVariable(wrt);
-    auto& g = *f.graph();
-    auto d = forwardSweep(g, f.node(), wrt.node().get(), t.node(), options);
-    return { f.graph(), d ? d : g.zero(tangentSpaceOf(f.space()), f.node()->states) };
+    checkIsAVariable(variable);
+    Graph& graph = *field.graph();
+    const NodePtr product = forwardSweep(graph, field.node(), variable.node().get(), tangent.node(), options);
+    return { field.graph(), product ? product : graph.zero(tangentSpaceOf(field.space()), field.node()->states) };
 }
 
-Field vjp(const Field& f, const Field& wrt, const Field& c, const DiffOptions& options)
+Field vectorJacobianProduct(const Field& field, const Field& variable, const Field& cotangent, const DifferentiationOptions& options)
 {
-    checkIsVariable(wrt);
-    auto& g = *f.graph();
-    return { f.graph(), reverseSweep(g, f.node(), wrt.node(), c.node(), options) };
+    checkIsAVariable(variable);
+    Graph& graph = *field.graph();
+    return { field.graph(), reverseSweep(graph, field.node(), variable.node(), cotangent.node(), options) };
 }
 
-LinearOperator transpose(const LinearOperator& linearOperator, const DiffOptions& options)
+LinearOperator transpose(const LinearOperator& linearOperator, const DifferentiationOptions& options)
 {
-    auto& g = *linearOperator.graph();
-    const auto seed = g.freshVariable(Space::Tangent, linearOperator.isZero() ? StateList{} : linearOperator.output()->states, "adjoint");
+    Graph& graph = *linearOperator.graph();
+    const StateList states = linearOperator.isZero() ? StateList {} : linearOperator.output()->states;
+    const NodePtr seed = graph.freshVariable(Space::Tangent, states, "adjoint");
+
     if (linearOperator.isZero())
     {
         return { linearOperator.graph(), seed, nullptr };
     }
-    // the operator is linear in its seed: its VJP with respect to the seed is its adjoint
-    return { linearOperator.graph(), seed, reverseSweep(g, linearOperator.output(), linearOperator.seed(), seed, options) };
+
+    // the operator is linear in its seed: its vector-Jacobian product with respect to the seed is its adjoint
+    return { linearOperator.graph(), seed, reverseSweep(graph, linearOperator.output(), linearOperator.seed(), seed, options) };
 }
 
 }  // namespace sofa::simulation::expression

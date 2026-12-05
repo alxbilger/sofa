@@ -39,14 +39,17 @@ Statement assign(const Field& variable, const Field& value)
     return { Statement::Kind::Assign, variable.node(), value.node() };
 }
 
-Statement evaluate(const Scalar& s)
+Statement evaluate(const Scalar& scalar)
 {
-    return { Statement::Kind::Evaluate, nullptr, s.node() };
+    return { Statement::Kind::Evaluate, nullptr, scalar.node() };
 }
 
 Statement linearize(const LinearOperator& linearOperator)
 {
-    if (linearOperator.isZero()) throw std::invalid_argument("expression: linearization of the zero operator");
+    if (linearOperator.isZero())
+    {
+        throw std::invalid_argument("expression: linearization of the zero operator");
+    }
     return { Statement::Kind::Linearize, linearOperator.seed(), linearOperator.output() };
 }
 

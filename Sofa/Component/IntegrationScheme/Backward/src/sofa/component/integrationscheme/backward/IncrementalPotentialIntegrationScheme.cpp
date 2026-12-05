@@ -32,7 +32,7 @@
 namespace sofa::component::integrationscheme::backward
 {
 
-namespace expr = sofa::simulation::expression;
+namespace expression = sofa::simulation::expression;
 
 /**
  * Everything the scheme computes, written once as expressions of the expression library.
@@ -45,109 +45,109 @@ namespace expr = sofa::simulation::expression;
  */
 struct IncrementalPotentialIntegrationScheme::Model
 {
-    expr::Context ctx;     ///< the mechanical states, forces, masses and mappings of the scene
-    expr::Program program { ctx }; ///< compiles and runs the statements
+    expression::Context context;     ///< the mechanical states, forces, masses and mappings of the scene
+    expression::Program program { context }; ///< compiles and runs the statements
     sofa::type::vector<std::string> neglectedTerms; ///< derivatives without a rule, ignored (e.g. dM/dx)
     SReal h;               ///< time step
     core::MultiVecCoordId xResult; ///< where the scene expects the position at the end of the step
     core::MultiVecDerivId vResult; ///< where the scene expects the velocity at the end of the step
 
     // Vectors of the scene
-    expr::Field position, velocity;     ///< state at the beginning of the time step
-    expr::Field x, v;                   ///< state during the iterations: x = x0 (+) h v, v the unknown
-    expr::Field f;                      ///< force, exposed to the other components
+    expression::Field position, velocity;     ///< state at the beginning of the time step
+    expression::Field x, v;                   ///< state during the iterations: x = x0 (+) h v, v the unknown
+    expression::Field f;                      ///< force, exposed to the other components
 
     // Vectors owned by the program, allocated once
-    expr::Field x0, v0;                 ///< copies of the state at the beginning of the time step
-    expr::Field vStart;                 ///< v at the beginning of a line search
-    expr::Field dv;                     ///< Newton direction, solution of A dv = b
-    expr::Field b;                      ///< right-hand side: -P grad Phi
+    expression::Field x0, v0;                 ///< copies of the state at the beginning of the time step
+    expression::Field vStart;                 ///< v at the beginning of a line search
+    expression::Field dv;                     ///< Newton direction, solution of A dv = b
+    expression::Field b;                      ///< right-hand side: -P grad Phi
 
     // Expressions
-    expr::Field xOfV;                   ///< x0 (+) h v: the position as a function of the unknown
-    expr::Field force;                  ///< -grad E
-    expr::Field rhs;                    ///< -P grad Phi, P being the projective constraints
-    expr::Scalar phi;                   ///< the incremental potential, at x
-    expr::Scalar slope;                 ///< -<b, dv> = <grad Phi, dv>: derivative of Phi along dv
-    expr::LinearOperator A;             ///< Hessian of Phi, at x
-    expr::LinearOperator M;             ///< mass, at x
+    expression::Field xOfV;                   ///< x0 (+) h v: the position as a function of the unknown
+    expression::Field force;                  ///< -grad E
+    expression::Field rhs;                    ///< -P grad Phi, P being the projective constraints
+    expression::Scalar phi;                   ///< the incremental potential, at x
+    expression::Scalar slope;                 ///< -<b, dv> = <grad Phi, dv>: derivative of Phi along dv
+    expression::LinearOperator A;             ///< Hessian of Phi, at x
+    expression::LinearOperator M;             ///< mass, at x
 
     // Linear systems: the linear solver of the scene, applied to an operator
     core::behavior::LinearSolver* solver;
-    std::unique_ptr<expr::LinearSystem> system; ///< A dv = b
+    std::unique_ptr<expression::LinearSystem> system; ///< A dv = b
     /// (mu, A + mu M) for increasing mu: used when A is not positive definite
-    sofa::type::vector<std::pair<SReal, std::unique_ptr<expr::LinearSystem>>> regularized;
+    sofa::type::vector<std::pair<SReal, std::unique_ptr<expression::LinearSystem>>> regularized;
 
     // Statements run in the line search
-    sofa::type::vector<expr::Statements> trials; ///< trials[k]: v = vStart + alpha dv, alpha = 2^-k, then Phi
-    expr::Statements restart;                    ///< v = 0, i.e. x = x0: an admissible state
+    sofa::type::vector<expression::Statements> trials; ///< trials[k]: v = vStart + alpha dv, alpha = 2^-k, then Phi
+    expression::Statements restart;                    ///< v = 0, i.e. x = x0: an admissible state
 
     std::string formulas; ///< human-readable potential, gradient and Hessian, printed with printLog
 
     Model(const simulation::MappingGraph& graph, core::MultiVecCoordId xResult, core::MultiVecDerivId vResult,
           SReal h, SReal rM, SReal rK, unsigned nbTrials, core::behavior::LinearSolver* solver)
-        : ctx(graph), h(h), xResult(xResult), vResult(vResult)
-        , position(ctx.point("position")), velocity(ctx.tangent("velocity"))
-        , x(ctx.point("x", xResult)), v(ctx.tangent("v", vResult)), f(ctx.cotangent("f"))
-        , x0(ctx.newPoint("x0")), v0(ctx.newTangent("v0")), vStart(ctx.newTangent("v_start"))
-        , dv(ctx.newTangent("dv")), b(ctx.newCotangent("b")), solver(solver)
+        : context(graph), h(h), xResult(xResult), vResult(vResult)
+        , position(context.point("position")), velocity(context.tangent("velocity"))
+        , x(context.point("x", xResult)), v(context.tangent("v", vResult)), f(context.cotangent("f"))
+        , x0(context.newPoint("x0")), v0(context.newTangent("v0")), vStart(context.newTangent("v_start"))
+        , dv(context.newTangent("dv")), b(context.newCotangent("b")), solver(solver)
     {
         // Derivatives that have no rule (the derivative of the mass with respect to the position,
         // third derivatives of the energy in the Rayleigh term...) are neglected, and listed
-        const expr::DiffOptions neglect { expr::MissingRulePolicy::Neglect, &neglectedTerms };
+        const expression::DifferentiationOptions neglect { expression::MissingRulePolicy::Neglect, &neglectedTerms };
 
         // The physics: the potential energy E of all the force fields and masses (gravity), the mass
         // M, and the Hessian H of E (the stiffness, up to the sign), only used by Rayleigh damping
-        const auto E = ctx.potential(x);
-        M = ctx.metric(x);
-        const auto H = expr::grad(expr::grad(E, x), x, neglect);
+        const auto E = context.potential(x);
+        M = context.metric(x);
+        const auto H = expression::gradient(expression::gradient(E, x), x, neglect);
 
         // The incremental potential. Its minimum is the velocity of backward Euler:
         // - kinetic term: 1/2 |v - v0|^2 in the norm of M (inertia);
         // - potential energy at the end of the step;
         // - Rayleigh damping, as a dissipation potential: h/2 (r_M <M v, v> + r_K <H v, v>).
         // dot(c, t) pairs a cotangent (M v, H v) with a tangent (v): the result is an energy.
-        phi = 0.5 * expr::dot(M(v - v0), v - v0) + E
-            + (0.5 * h * rM) * expr::dot(M(v), v) + (0.5 * h * rK) * expr::dot(H(v), v);
+        phi = 0.5 * expression::dot(M(v - v0), v - v0) + E
+            + (0.5 * h * rM) * expression::dot(M(v), v) + (0.5 * h * rK) * expression::dot(H(v), v);
 
         // Phi is a function of v only through x(v) = x0 (+) h v. To differentiate with respect to v,
         // x is replaced by x(v): the chain rule then brings the factor h on grad E, and h^2 on its
         // Hessian. After differentiation, x(v) is replaced back by x: the scene keeps x equal to
         // x(v) (each update of v is followed by x = xOfV), so the gradient and the Hessian are
         // evaluated with the forces and the stiffness already computed at x.
-        xOfV = expr::retract(x0, h * v);
-        const auto G = expr::grad(expr::substitute(phi, x, xOfV), v, neglect); // grad Phi = h R(v)
-        A = expr::substitute(expr::grad(G, v, neglect), xOfV, x);              // hess Phi, symmetric
+        xOfV = expression::retract(x0, h * v);
+        const auto G = expression::gradient(expression::substitute(phi, x, xOfV), v, neglect); // grad Phi = h R(v)
+        A = expression::substitute(expression::gradient(G, v, neglect), xOfV, x);              // hess Phi, symmetric
 
-        force = -expr::grad(E, x);
+        force = -expression::gradient(E, x);
         // Newton: A dv = -grad Phi. The projection P removes the constrained (fixed) dofs.
-        rhs = ctx.project(-expr::substitute(G, xOfV, x));
+        rhs = context.project(-expression::substitute(G, xOfV, x));
         // dv is a combination of projected vectors, so <grad Phi, dv> = <P grad Phi, dv> = -<b, dv>
-        slope = -1 * expr::dot(b, dv);
-        system = std::make_unique<expr::LinearSystem>(program, A, solver);
+        slope = -1 * expression::dot(b, dv);
+        system = std::make_unique<expression::LinearSystem>(program, A, solver);
 
-        restart.assign({ expr::assign(v, 0 * v0), expr::assign(x, xOfV) });
+        restart.assign({ expression::assign(v, 0 * v0), expression::assign(x, xOfV) });
 
         // One list of statements per step length of the line search: each is compiled once, and
         // reused at each iteration of each time step. A trial ends with the evaluation of Phi.
         SReal alpha = 1;
         for (unsigned k = 0; k < nbTrials; ++k, alpha /= 2)
         {
-            trials.push_back({ expr::assign(v, vStart + alpha * dv), expr::assign(x, xOfV), expr::evaluate(phi) });
+            trials.push_back({ expression::assign(v, vStart + alpha * dv), expression::assign(x, xOfV), expression::evaluate(phi) });
         }
-        formulas = expr::formula(phi, "Phi") + expr::formula(G, "grad Phi") + expr::formula(A, "hess Phi");
+        formulas = expression::formula(phi, "Phi") + expression::formula(G, "grad Phi") + expression::formula(A, "hess Phi");
     }
 
     /// The system A + mu M, mu = 10^(k-1). It is built at its first use, since most scenes never
     /// need it, and kept afterwards (its plans and, for a direct solver, its matrix pattern).
     /// M is used, rather than the identity, because it has the units of A (up to h^2 factors already
     /// in A) and does not depend on the resolution of the mesh.
-    expr::LinearSystem& regularizedSystem(std::size_t k)
+    expression::LinearSystem& regularizedSystem(std::size_t k)
     {
         while (regularized.size() <= k)
         {
             const SReal mu = std::pow(10_sreal, static_cast<SReal>(regularized.size()) - 1); // 0.1, 1, 10...
-            regularized.emplace_back(mu, std::make_unique<expr::LinearSystem>(program, A + mu * M, solver));
+            regularized.emplace_back(mu, std::make_unique<expression::LinearSystem>(program, A + mu * M, solver));
         }
         return *regularized[k].second;
     }
@@ -156,7 +156,7 @@ struct IncrementalPotentialIntegrationScheme::Model
     /// the vectors where the result is expected: if any of them changes, the model is rebuilt.
     bool isUpToDate(core::MultiVecCoordId xr, core::MultiVecDerivId vr, SReal dt, std::size_t nbTrials) const
     {
-        return ctx.isUpToDate() && dt == h && nbTrials == trials.size()
+        return context.isUpToDate() && dt == h && nbTrials == trials.size()
             && xr.getDefaultId() == xResult.getDefaultId() && vr.getDefaultId() == vResult.getDefaultId();
     }
 };
@@ -190,10 +190,10 @@ void IncrementalPotentialIntegrationScheme::doSetupIntegrationStep(const core::E
     // Start from the current state of the scene, with the initial guess v = v0 (constant velocity).
     // x0 and v0 are copied: x and v may be the same vectors as position and velocity.
     auto& m = *m_model;
-    m.program.run({ expr::assign(m.x0, m.position),
-                    expr::assign(m.v0, m.velocity),
-                    expr::assign(m.v, m.v0),
-                    expr::assign(m.x, m.xOfV) });
+    m.program.run({ expression::assign(m.x0, m.position),
+                    expression::assign(m.v0, m.velocity),
+                    expression::assign(m.v, m.v0),
+                    expression::assign(m.x, m.xOfV) });
 }
 
 void IncrementalPotentialIntegrationScheme::integrate(const core::ExecParams* params, SReal dt,
@@ -246,7 +246,7 @@ void IncrementalPotentialIntegrationScheme::computeRHS(bool)
     // right-hand side, and for the linearization of the Hessian (the components store what their
     // derivatives need). The value of Phi is the reference of the line search.
     auto& m = *m_model;
-    m.program.run({ expr::assign(m.f, m.force), expr::assign(m.b, m.rhs), expr::evaluate(m.phi), expr::linearize(m.A) });
+    m.program.run({ expression::assign(m.f, m.force), expression::assign(m.b, m.rhs), expression::evaluate(m.phi), expression::linearize(m.A) });
     m_phi = m.program.value(m.phi);
 }
 
@@ -338,7 +338,7 @@ void IncrementalPotentialIntegrationScheme::updateStatesFromLinearSolution(SReal
     // Not used by integrate, which moves the state in lineSearch: part of the interface of
     // ImplicitIntegrationScheme, for the callers driving the iterations themselves
     auto& m = *m_model;
-    m.program.run({ expr::assign(m.v, m.v + alpha * m.dv), expr::assign(m.x, m.xOfV) });
+    m.program.run({ expression::assign(m.v, m.v + alpha * m.dv), expression::assign(m.x, m.xOfV) });
 }
 
 void registerIncrementalPotentialIntegrationScheme(sofa::core::ObjectFactory* factory)

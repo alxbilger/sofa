@@ -443,33 +443,40 @@ void Program::recordTheResults(const PlanWithVectors& planWithVectors)
     }
 }
 
+bool Program::PlanWithVectors::isOnState(int vector, core::behavior::BaseMechanicalState* state) const
+{
+    if (vector < 0)
+    {
+        return false;
+    }
+    const auto& states = plan.vectors[vector].states;
+    return std::binary_search(states.begin(), states.end(), state);
+}
+
+core::VecId Program::PlanWithVectors::vectorOnState(int vector, core::behavior::BaseMechanicalState* state) const
+{
+    if (!isOnState(vector, state))
+    {
+        return core::VecId::null();
+    }
+    if (plan.vectors[vector].isPoint)
+    {
+        return positionVectors[vector].getId(state);
+    }
+    return derivativeVectors[vector].getId(state);
+}
+
 /// The only place calling the components.
 void Program::execute(const Task& task, PlanWithVectors& planWithVectors)
 {
     const auto& vectors = planWithVectors.plan.vectors;
     auto& scalars = planWithVectors.scalars;
 
-    const auto positions = [&](int vector) { return planWithVectors.positionVectors[vector]; };
-    const auto derivatives = [&](int vector) { return planWithVectors.derivativeVectors[vector]; };
-    const auto isOnState = [&](int vector, core::behavior::BaseMechanicalState* state)
-    {
-        return vector >= 0 && std::binary_search(vectors[vector].states.begin(), vectors[vector].states.end(), state);
-    };
-    const auto vectorOnState = [&](int vector, core::behavior::BaseMechanicalState* state) -> core::VecId
-    {
-        if (!isOnState(vector, state))
-        {
-            return core::VecId::null();
-        }
-        if (vectors[vector].isPoint)
-        {
-            return planWithVectors.positionVectors[vector].getId(state);
-        }
-        return planWithVectors.derivativeVectors[vector].getId(state);
-    };
-
+    const auto& positions = planWithVectors.positionVectors;     // of each vector of the plan
+    const auto& derivatives = planWithVectors.derivativeVectors; // of each vector of the plan
+    const auto& inputs = task.inputs;
     const int output = task.output;
-    const auto input = [&](std::size_t position) { return position < task.inputs.size() ? task.inputs[position] : -1; };
+
     core::MechanicalParams mechanicalParams(m_mechanicalParams);
 
     switch (task.action)
@@ -478,7 +485,7 @@ void Program::execute(const Task& task, PlanWithVectors& planWithVectors)
         {
             for (auto* state : vectors[output].states)
             {
-                state->resetVec(&mechanicalParams, vectorOnState(output, state));
+                state->resetVec(&mechanicalParams, planWithVectors.vectorOnState(output, state));
             }
             break;
         }
@@ -486,15 +493,15 @@ void Program::execute(const Task& task, PlanWithVectors& planWithVectors)
         case Action::CombineVectors:
         {
             // output = first + factor * second, on each state of the output
-            const int first = input(0);
-            const int second = input(1);
+            const int first = inputs[0];
+            const int second = inputs.size() > 1 ? inputs[1] : -1;
             for (auto* state : vectors[output].states)
             {
-                const bool leavesTheOutputUnchanged = first == output && !isOnState(second, state);
+                const bool leavesTheOutputUnchanged = first == output && !planWithVectors.isOnState(second, state);
                 if (!leavesTheOutputUnchanged)
                 {
-                    state->vOp(&mechanicalParams, vectorOnState(output, state), vectorOnState(first, state),
-                               vectorOnState(second, state), task.factor);
+                    state->vOp(&mechanicalParams, planWithVectors.vectorOnState(output, state), planWithVectors.vectorOnState(first, state),
+                               planWithVectors.vectorOnState(second, state), task.factor);
                 }
             }
             break;
@@ -503,15 +510,15 @@ void Program::execute(const Task& task, PlanWithVectors& planWithVectors)
         case Action::ProjectResponse:
         {
             // the constraints on the states of the vector
-            mechanicalParams.setDx(derivatives(output));
+            mechanicalParams.setDx(derivatives[output]);
             m_context.mappingGraph().algorithms.traverse_([&](core::behavior::BaseProjectiveConstraintSet& constraint)
             {
                 const auto& constrainedStates = constraint.getMechanicalStates();
                 const bool isOnTheVector = std::all_of(constrainedStates.begin(), constrainedStates.end(),
-                                                       [&](auto* state) { return isOnState(output, state); });
+                                                       [&](auto* state) { return planWithVectors.isOnState(output, state); });
                 if (isOnTheVector)
                 {
-                    constraint.projectResponse(&mechanicalParams, derivatives(output));
+                    constraint.projectResponse(&mechanicalParams, derivatives[output]);
                 }
             });
             break;
@@ -521,52 +528,52 @@ void Program::execute(const Task& task, PlanWithVectors& planWithVectors)
         {
             if (task.node->space == Space::Point)
             {
-                common::DifferentialOperations::pushforwardCoord(m_context.mappingGraph(), mechanicalParams, positions(output));
+                common::DifferentialOperations::pushforwardCoord(m_context.mappingGraph(), mechanicalParams, positions[output]);
             }
             else
             {
-                common::DifferentialOperations::pushforwardTangent(m_context.mappingGraph(), mechanicalParams, derivatives(output));
+                common::DifferentialOperations::pushforwardTangent(m_context.mappingGraph(), mechanicalParams, derivatives[output]);
             }
             break;
         }
 
         case Action::Apply:
         {
-            task.node->mapping->apply(&mechanicalParams, positions(output), positions(input(0)));
+            task.node->mapping->apply(&mechanicalParams, positions[output], positions[inputs[0]]);
             break;
         }
 
         case Action::ApplyJ:
         {
-            task.node->mapping->applyJ(&mechanicalParams, derivatives(output), derivatives(input(0)));
+            task.node->mapping->applyJ(&mechanicalParams, derivatives[output], derivatives[inputs[0]]);
             break;
         }
 
         case Action::ApplyJT:
         {
-            task.node->mapping->applyJT(&mechanicalParams, derivatives(output), derivatives(input(0)));
+            task.node->mapping->applyJT(&mechanicalParams, derivatives[output], derivatives[inputs[0]]);
             break;
         }
 
         case Action::UpdateK:
         {
-            task.node->mapping->updateK(&mechanicalParams, derivatives(input(0)));
+            task.node->mapping->updateK(&mechanicalParams, derivatives[inputs[0]]);
             break;
         }
 
         case Action::ApplyDJT:
         {
-            const auto childForce = derivatives(input(0));
-            mechanicalParams.setDx(derivatives(input(1)));
+            const auto childForce = derivatives[inputs[0]];
+            mechanicalParams.setDx(derivatives[inputs[1]]);
             mechanicalParams.setF(childForce); // some mappings read the child force in the parameters
             mechanicalParams.setKFactor(task.factor);
-            task.node->mapping->applyDJT(&mechanicalParams, derivatives(output), childForce);
+            task.node->mapping->applyDJT(&mechanicalParams, derivatives[output], childForce);
             break;
         }
 
         case Action::AddForce:
         {
-            task.node->scalarFunction->addForce(&mechanicalParams, derivatives(output), positions(input(0)), derivatives(input(1)));
+            task.node->scalarFunction->addForce(&mechanicalParams, derivatives[output], positions[inputs[0]], derivatives[inputs[1]]);
             break;
         }
 
@@ -574,31 +581,31 @@ void Program::execute(const Task& task, PlanWithVectors& planWithVectors)
         {
             mechanicalParams.setKFactor(task.factor);
             mechanicalParams.setBFactor(task.secondFactor);
-            task.node->scalarFunction->addDForce(&mechanicalParams, derivatives(output), derivatives(input(2)),
-                                                 positions(input(0)), derivatives(input(1)));
+            task.node->scalarFunction->addDForce(&mechanicalParams, derivatives[output], derivatives[inputs[2]],
+                                                 positions[inputs[0]], derivatives[inputs[1]]);
             break;
         }
 
         case Action::AddMDx:
         {
-            mechanicalParams.setDx(derivatives(input(0)));
-            task.node->metric->addMDx(&mechanicalParams, derivatives(output), task.factor);
+            mechanicalParams.setDx(derivatives[inputs[0]]);
+            task.node->metric->addMDx(&mechanicalParams, derivatives[output], task.factor);
             break;
         }
 
         case Action::GetPotentialEnergy:
         {
-            scalars[output] = task.node->scalarFunction->getPotentialEnergy(&mechanicalParams, positions(input(0)));
+            scalars[output] = task.node->scalarFunction->getPotentialEnergy(&mechanicalParams, positions[inputs[0]]);
             break;
         }
 
         case Action::SquaredNorm:
         {
-            const int field = input(0);
+            const int field = inputs[0];
             scalars[output] = 0;
             for (auto* state : vectors[field].states)
             {
-                scalars[output] += state->vDot(&mechanicalParams, vectorOnState(field, state), vectorOnState(field, state));
+                scalars[output] += state->vDot(&mechanicalParams, planWithVectors.vectorOnState(field, state), planWithVectors.vectorOnState(field, state));
             }
             break;
         }
@@ -606,14 +613,14 @@ void Program::execute(const Task& task, PlanWithVectors& planWithVectors)
         case Action::Dot:
         {
             // on the states of both fields (zero elsewhere)
-            const int cotangent = input(0);
-            const int tangent = input(1);
+            const int cotangent = inputs[0];
+            const int tangent = inputs[1];
             scalars[output] = 0;
             for (auto* state : vectors[cotangent].states)
             {
-                if (isOnState(tangent, state))
+                if (planWithVectors.isOnState(tangent, state))
                 {
-                    scalars[output] += state->vDot(&mechanicalParams, vectorOnState(cotangent, state), vectorOnState(tangent, state));
+                    scalars[output] += state->vDot(&mechanicalParams, planWithVectors.vectorOnState(cotangent, state), planWithVectors.vectorOnState(tangent, state));
                 }
             }
             break;
@@ -627,7 +634,7 @@ void Program::execute(const Task& task, PlanWithVectors& planWithVectors)
 
         case Action::AddScalar:
         {
-            scalars[output] += task.factor * scalars[input(0)];
+            scalars[output] += task.factor * scalars[inputs[0]];
             break;
         }
     }

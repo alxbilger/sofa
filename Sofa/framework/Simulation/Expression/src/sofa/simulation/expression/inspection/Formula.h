@@ -70,8 +70,8 @@ namespace sofa::simulation::expression
  *   otherwise p1, t1, c1, s1 for a point, a tangent, a cotangent or a scalar.
  * The zero rate of a potential without rate is omitted.
  */
-SOFA_SIMULATION_EXPRESSION_API std::string formula(const Scalar& s, const std::string& name = "E");
-SOFA_SIMULATION_EXPRESSION_API std::string formula(const Field& f, const std::string& name = "f");
+SOFA_SIMULATION_EXPRESSION_API std::string formula(const Scalar& scalar, const std::string& name = "E");
+SOFA_SIMULATION_EXPRESSION_API std::string formula(const Field& field, const std::string& name = "f");
 
 /// Formula of the application of the operator to its seed: "A(dx) = ...".
 SOFA_SIMULATION_EXPRESSION_API std::string formula(const LinearOperator& linearOperator, const std::string& name = "A");
@@ -88,21 +88,21 @@ class SOFA_SIMULATION_EXPRESSION_API FormulaWriter
 public:
     enum class Naming { Shared, All };
 
-    /// @param inlined nodes never named (printed inline)
+    /// @param isNeverNamed the nodes it accepts are always printed inline
     FormulaWriter(const sofa::type::vector<NodePtr>& roots, Naming naming,
-                  std::function<bool(const Node*)> inlined = {});
+                  std::function<bool(const Node*)> isNeverNamed = {});
+
+    /// "leftHandSide = formula of the root", followed by the "where" clause of the names it uses.
+    [[nodiscard]] std::string print(const Node& root, const std::string& leftHandSide, const std::string& equals = " = ");
 
     /// Name of a node, or nullptr if it is printed inline.
-    [[nodiscard]] const std::string* nameOf(const Node* n) const;
+    [[nodiscard]] const std::string* nameOf(const Node* node) const;
 
     /// Name of a node, or its formula if it has no name.
-    [[nodiscard]] std::string nameOrFormula(const Node& n);
+    [[nodiscard]] std::string nameOrFormula(const Node& node);
 
     /// Formula of a node, its inputs being referred to by their names (or inline).
-    [[nodiscard]] std::string definition(const Node& n);
-
-    /// "lhs = formula of root", followed by the "where" clause of the names it uses.
-    [[nodiscard]] std::string print(const Node& root, const std::string& lhs, const std::string& equals = " = ");
+    [[nodiscard]] std::string definition(const Node& node);
 
     /// Name of a component for printing (its name, or its class name if it has none).
     static std::string componentName(const core::objectmodel::Base* component);
@@ -114,21 +114,30 @@ public:
     static std::string number(SReal value);
 
 private:
-    /// Sum < scalar product < application of a linear operator (right-associative) < atom
+    /// How tightly a formula binds: a sum < a scalar product < the application of a linear
+    /// operator (right-associative) < an atom. Decides the parentheses.
     enum Precedence { Sum = 1, Product = 2, Application = 3, Atom = 4 };
 
-    void nameIfNeeded(const Node& n);
-    std::string unique(std::string name);
-    std::string ref(const NodePtr& input, Precedence minPrecedence);
-    std::string arguments(const Node& n);
-    std::pair<std::string, Precedence> expression(const Node& n);
+    struct Formula
+    {
+        std::string text;
+        Precedence precedence;
+    };
+
+    Formula formulaOf(const Node& node);
+    std::string inputText(const NodePtr& input, Precedence minimumPrecedence);
+    std::string pointAndRate(const Node& node);
+
+    void giveANameIfNeeded(const Node& node);
+    std::string nameAfterTheSpace(const Node& node);
+    std::string uniqueName(std::string name);
 
     Naming m_naming;
-    std::function<bool(const Node*)> m_inlined;
-    std::unordered_map<const Node*, int> m_uses;
+    std::function<bool(const Node*)> m_isNeverNamed;
+    std::unordered_map<const Node*, int> m_numberOfUses;
     std::unordered_map<const Node*, std::string> m_names;
-    std::set<std::string> m_used;
-    std::unordered_map<std::string, int> m_counters; ///< per name prefix
+    std::set<std::string> m_usedNames;
+    std::unordered_map<std::string, int> m_numberOfNamesWithPrefix;
 };
 
 }  // namespace sofa::simulation::expression

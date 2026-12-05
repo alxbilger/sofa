@@ -27,7 +27,7 @@
 
 /**
  * @file Rules.h
- * @brief Differentiation rules of the IR ops: the only place where calculus is encoded.
+ * @brief The differentiation rules of the operations: the only place where calculus is encoded.
  *
  * Rule table (x: point, t: tangent, c: cotangent, r: rate, J = dphi/dx, g = generalized
  * gradient of psi). "-" means no rule: asking for it is an error (or a neglected term).
@@ -59,32 +59,32 @@ namespace sofa::simulation::expression
 SOFA_SIMULATION_EXPRESSION_API Space tangentSpaceOf(Space space);
 
 /**
- * @brief Forward-mode rule.
- * @param dInputs tangents of the inputs of @p node, nullptr meaning zero (input independent of
- *                the differentiation variable)
- * @return tangent of the output of @p node, nullptr meaning zero
+ * @brief Forward-mode rule (Jacobian-vector product).
+ * @param inputTangents the tangents of the inputs of @p node, nullptr meaning zero (an input which
+ *                      does not depend on the differentiation variable)
+ * @return the tangent of the output of @p node, nullptr meaning zero
  */
-SOFA_SIMULATION_EXPRESSION_API NodePtr jvpRule(Graph& graph, const Node& node,
-                                         const sofa::type::vector<NodePtr>& dInputs,
-                                         const DiffOptions& options);
+SOFA_SIMULATION_EXPRESSION_API NodePtr forwardRule(Graph& graph, const Node& node,
+                                                   const sofa::type::vector<NodePtr>& inputTangents,
+                                                   const DifferentiationOptions& options);
 
-/// Contribution of a reverse-mode rule to the cotangent of one input.
-struct SOFA_SIMULATION_EXPRESSION_API VjpContribution
+/// What a reverse-mode rule gives to the cotangent of one input.
+struct SOFA_SIMULATION_EXPRESSION_API ReverseRuleContribution
 {
-    NodePtr value;                 ///< nullptr: zero contribution
-    const char* missing { nullptr }; ///< not null: no rule exists for this input (reason)
+    NodePtr value;                   ///< nullptr: zero contribution
+    const char* missing { nullptr }; ///< not null: no rule exists for this input (the reason)
 };
 
 /**
- * @brief Reverse-mode rule.
- * @param dOutput cotangent of the output of @p node
+ * @brief Reverse-mode rule (vector-Jacobian product).
+ * @param outputCotangent the cotangent of the output of @p node
  * @return one contribution per input of @p node
  */
-SOFA_SIMULATION_EXPRESSION_API sofa::type::vector<VjpContribution> vjpRule(Graph& graph, const Node& node,
-                                                                     const NodePtr& dOutput);
+SOFA_SIMULATION_EXPRESSION_API sofa::type::vector<ReverseRuleContribution> reverseRule(Graph& graph, const Node& node,
+                                                                                       const NodePtr& outputCotangent);
 
 /// Applies the policy of @p options to a missing rule. Throws with MissingRulePolicy::Throw.
 SOFA_SIMULATION_EXPRESSION_API void handleMissingRule(const Node& node, const std::string& reason,
-                                                const DiffOptions& options);
+                                                const DifferentiationOptions& options);
 
 }  // namespace sofa::simulation::expression

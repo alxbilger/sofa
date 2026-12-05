@@ -68,14 +68,26 @@ std::string timesFactor(SReal factor)
     return factor == 1 ? std::string() : FormulaWriter::number(factor) + "*";
 }
 
+/// The name of a vector of the plan; "0" for no vector (-1).
+std::string vectorName(const Plan& plan, int vector)
+{
+    return vector >= 0 ? plan.vectors[vector].name : std::string("0");
+}
+
 /// The text of a task, e.g. "psi.addForce(f: g, x: x, v: v)".
 std::string textOf(const Plan& plan, const Task& task)
 {
-    const auto vectorName = [&](int vector) { return vector >= 0 ? plan.vectors[vector].name : std::string("0"); };
-    const auto scalarName = [&](int scalar) { return plan.scalarNames[scalar]; };
-    const auto input = [&](std::size_t position) { return vectorName(task.inputs[position]); };
-    const std::string output = task.computesAScalar() ? scalarName(task.output) : vectorName(task.output);
+    const std::string output = task.computesAScalar() ? plan.scalarNames[task.output] : vectorName(plan, task.output);
     const std::string component = componentNameOf(task);
+
+    sofa::type::vector<std::string> input; // the names of the input vectors (the inputs of AddScalar are scalars)
+    if (task.action != Action::AddScalar)
+    {
+        for (const int vector : task.inputs)
+        {
+            input.push_back(vectorName(plan, vector));
+        }
+    }
 
     switch (task.action)
     {
@@ -88,14 +100,14 @@ std::string textOf(const Plan& plan, const Task& task)
             const int first = task.inputs[0];
             const int second = task.inputs.size() > 1 ? task.inputs[1] : -1;
 
-            std::string sum = first >= 0 ? vectorName(first) : "";
+            std::string sum = first >= 0 ? vectorName(plan, first) : "";
             if (second >= 0 && sum.empty())
             {
-                sum = (task.factor == -1 ? "-" : timesFactor(task.factor)) + vectorName(second);
+                sum = (task.factor == -1 ? "-" : timesFactor(task.factor)) + vectorName(plan, second);
             }
             else if (second >= 0)
             {
-                sum += (task.factor < 0 ? " - " : " + ") + timesFactor(std::abs(task.factor)) + vectorName(second);
+                sum += (task.factor < 0 ? " - " : " + ") + timesFactor(std::abs(task.factor)) + vectorName(plan, second);
             }
             return "vOp(" + output + " = " + (sum.empty() ? "0" : sum) + ")";
         }
@@ -107,46 +119,46 @@ std::string textOf(const Plan& plan, const Task& task)
             return "propagate(" + output + ")   to the mapped states";
 
         case Action::Apply:
-            return component + ".apply(out: " + output + ", in: " + input(0) + ")";
+            return component + ".apply(out: " + output + ", in: " + input[0] + ")";
 
         case Action::ApplyJ:
-            return component + ".applyJ(out: " + output + ", in: " + input(0) + ")";
+            return component + ".applyJ(out: " + output + ", in: " + input[0] + ")";
 
         case Action::ApplyJT:
-            return component + ".applyJT(out: " + output + ", in: " + input(0) + ")";
+            return component + ".applyJT(out: " + output + ", in: " + input[0] + ")";
 
         case Action::UpdateK:
-            return component + ".updateK(childForce: " + input(0) + ")";
+            return component + ".updateK(childForce: " + input[0] + ")";
 
         case Action::ApplyDJT:
-            return component + ".applyDJT(out: " + output + ", childForce: " + input(0) + ", dx: " + input(1)
+            return component + ".applyDJT(out: " + output + ", childForce: " + input[0] + ", dx: " + input[1]
                    + ", kFactor: " + FormulaWriter::number(task.factor) + ")";
 
         case Action::AddForce:
-            return component + ".addForce(f: " + output + ", x: " + input(0) + ", v: " + input(1) + ")";
+            return component + ".addForce(f: " + output + ", x: " + input[0] + ", v: " + input[1] + ")";
 
         case Action::AddDForce:
-            return component + ".addDForce(df: " + output + ", dx: " + input(2) + ", x: " + input(0) + ", v: " + input(1)
+            return component + ".addDForce(df: " + output + ", dx: " + input[2] + ", x: " + input[0] + ", v: " + input[1]
                    + ", kFactor: " + FormulaWriter::number(task.factor)
                    + ", bFactor: " + FormulaWriter::number(task.secondFactor) + ")";
 
         case Action::AddMDx:
-            return component + ".addMDx(f: " + output + ", dx: " + input(0) + ", factor: " + FormulaWriter::number(task.factor) + ")";
+            return component + ".addMDx(f: " + output + ", dx: " + input[0] + ", factor: " + FormulaWriter::number(task.factor) + ")";
 
         case Action::GetPotentialEnergy:
-            return output + " = " + component + ".getPotentialEnergy(x: " + input(0) + ")";
+            return output + " = " + component + ".getPotentialEnergy(x: " + input[0] + ")";
 
         case Action::SquaredNorm:
-            return output + " = vDot(" + input(0) + ", " + input(0) + ")";
+            return output + " = vDot(" + input[0] + ", " + input[0] + ")";
 
         case Action::Dot:
-            return output + " = vDot(" + input(0) + ", " + input(1) + ")";
+            return output + " = vDot(" + input[0] + ", " + input[1] + ")";
 
         case Action::SetScalar:
             return output + " = " + FormulaWriter::number(task.factor);
 
         case Action::AddScalar:
-            return output + " += " + timesFactor(task.factor) + scalarName(task.inputs[0]);
+            return output + " += " + timesFactor(task.factor) + plan.scalarNames[task.inputs[0]];
     }
     return "?";
 }
@@ -164,6 +176,16 @@ std::string listOf(const sofa::type::vector<int>& numbers)
         result += (result.empty() ? "" : ", ") + std::to_string(number);
     }
     return result;
+}
+
+/// The label with its quotes escaped, for the dot language.
+std::string escapedForDot(std::string label)
+{
+    for (std::size_t quote = label.find('"'); quote != std::string::npos; quote = label.find('"', quote + 2))
+    {
+        label.insert(quote, "\\");
+    }
+    return label;
 }
 
 /// The stage of each task: 1 + the latest stage of the tasks it waits for.
@@ -333,21 +355,12 @@ std::string tasksToString(const Plan& plan)
 
 std::string toDot(const Plan& plan)
 {
-    const auto escaped = [](std::string label)
-    {
-        for (std::size_t quote = label.find('"'); quote != std::string::npos; quote = label.find('"', quote + 2))
-        {
-            label.insert(quote, "\\");
-        }
-        return label;
-    };
-
     std::ostringstream text;
     text << "digraph plan {\n  node [shape=box, fontname=\"monospace\"];\n";
 
     for (std::size_t task = 0; task < plan.tasks.size(); ++task)
     {
-        text << "  t" << task + 1 << " [label=\"" << task + 1 << ". " << escaped(textOf(plan, plan.tasks[task])) << "\""
+        text << "  t" << task + 1 << " [label=\"" << task + 1 << ". " << escapedForDot(textOf(plan, plan.tasks[task])) << "\""
              << (plan.tasks[task].callsAComponent() ? ", style=bold" : "") << "];\n";
     }
 

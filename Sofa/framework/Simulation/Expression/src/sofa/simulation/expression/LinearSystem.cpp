@@ -35,23 +35,64 @@ namespace sofa::simulation::expression
 namespace
 {
 
-std::logic_error notLowerable(const Node& term, const std::string& reason)
+std::logic_error cannotBeLowered(const Node& term, const std::string& reason)
 {
-    return std::logic_error("expression: the operator cannot be lowered to a LinearSolver (" + reason
-                            + "): " + term.label());
+    return std::logic_error("expression: the operator cannot be lowered to a LinearSolver (" + reason + "): " + term.label());
 }
 
-const void* componentOf(const Node& n)
+const void* componentOf(const Node& node)
 {
-    return n.mapping ? static_cast<const void*>(n.mapping)
-         : n.scalarFunction ? static_cast<const void*>(n.scalarFunction)
-                            : static_cast<const void*>(n.metric);
+    if (node.mapping)
+    {
+        return node.mapping;
+    }
+    if (node.scalarFunction)
+    {
+        return node.scalarFunction;
+    }
+    return node.metric;
+}
+
+bool areEqual(SReal first, SReal second)
+{
+    return std::abs(first - second) <= 1e-12 * std::max<SReal>(1, std::abs(first));
+}
+
+void addTo(std::optional<SReal>& factor, SReal value)
+{
+    factor = factor.value_or(0) + value;
+}
+
+/// The factor shared by all the components having a product of this kind (0 if none has one).
+SReal commonFactorOf(const type::vector<std::optional<SReal>>& factorOfEachComponent, const std::string& kind)
+{
+    std::optional<SReal> commonFactor;
+    for (const auto& factor : factorOfEachComponent)
+    {
+        if (!factor)
+        {
+            continue;
+        }
+        if (!commonFactor)
+        {
+            commonFactor = factor;
+        }
+        else if (!areEqual(*factor, *commonFactor))
+        {
+            throw std::logic_error("expression: the operator cannot be lowered to a LinearSolver: "
+                                   "the components have different factors for the " + kind + " products");
+        }
+    }
+    return commonFactor.value_or(0);
 }
 
 }  // namespace
 
+
 LinearSystem::LinearSystem(Program& program, LinearOperator linearOperator, core::behavior::LinearSolver* solver)
-    : m_program(program), m_operator(std::move(linearOperator)), m_solver(solver)
+    : m_program(program)
+    , m_operator(std::move(linearOperator))
+    , m_solver(solver)
 {
     if (!m_solver || !m_solver->getLinearSystem())
     {
@@ -62,134 +103,189 @@ LinearSystem::LinearSystem(Program& program, LinearOperator linearOperator, core
         return;
     }
 
-    match(m_operator.output(), 1);
-
-    // One factor per kind of product, shared by all the components
-    auto factorOf = [this](char kind, SReal& factor)
-    {
-        bool known = false;
-        for (const auto& [key, value] : m_contributions)
-        {
-            if (key.first != kind) continue;
-            if (!known)
-            {
-                factor = value;
-                known = true;
-            }
-            else if (std::abs(value - factor) > 1e-12 * std::max<SReal>(1, std::abs(factor)))
-            {
-                throw std::logic_error(std::string("expression: the operator cannot be lowered to a LinearSolver: "
-                    "the components have different factors for the products of kind ") + kind);
-            }
-        }
-    };
-    factorOf('M', m_factors.m);
-    factorOf('B', m_factors.b);
-    factorOf('K', m_factors.k);
-    // TODO: check that every component of the mapping graph contributes (a component missing in
-    // the expression is still assembled by the LinearSolver)
+    recognizeTerm(m_operator.output(), 1);
+    findTheCommonFactors();
 }
 
-void LinearSystem::match(const NodePtr& node, SReal coefficient)
+
+/*****************************************************************************************
+ * The structure of the operator: A = m M + b B + k K
+ *****************************************************************************************/
+
+/// Adds the factors of the term (multiplied by the coefficient) to the factors of its component.
+void LinearSystem::recognizeTerm(const NodePtr& term, SReal coefficient)
 {
-    const Node& n = *node;
-    switch (n.operation)
+    const Node& node = *term;
+
+    switch (node.operation)
     {
         case Operation::Zero:
             return;
 
-        // structure on the output side
+        // The structure on the output side
         case Operation::Sum:
         case Operation::Join:
-            for (const auto& term : n.inputs) match(term, coefficient);
-            return;
-        case Operation::Scale:
-            match(n.inputs[0], coefficient * n.factor);
-            return;
-        case Operation::Project: // applied by the linear system itself
-            match(n.inputs[0], coefficient);
-            return;
-        case Operation::Pullback: // J^T (.) J: the linear system assembles through the mappings
-            match(n.inputs[1], coefficient);
+            for (const auto& input : node.inputs)
+            {
+                recognizeTerm(input, coefficient);
+            }
             return;
 
-        // products of the components, SOFA signs: K = -dg/dx, B = -dg/dr
-        case Operation::MetricProduct:
-            m_contributions[{'M', componentOf(n)}] += coefficient * inputCoefficient(n.inputs[1]);
-            m_point = m_point ? m_point : rootOf(n.inputs[0].get());
+        case Operation::Scale:
+            recognizeTerm(node.inputs[0], coefficient * node.factor);
             return;
+
+        case Operation::Project:
+            // applied by the linear system itself
+            recognizeTerm(node.inputs[0], coefficient);
+            return;
+
+        case Operation::Pullback:
+            // J^T (...) J: the linear system assembles through the mappings
+            recognizeTerm(node.inputs[1], coefficient);
+            return;
+
+        // The products of the components, with the signs of SOFA: K = -dg/dx, B = -dg/dr
+        case Operation::MetricProduct:
+        {
+            addTo(m_factorsOfEachComponent[componentOf(node)].mass, coefficient * coefficientOfTheSeedIn(node.inputs[1]));
+            m_point = m_point ? m_point : rootVariableOf(node.inputs[0].get());
+            return;
+        }
+
         case Operation::GradientDerivative:
         {
-            const SReal c = coefficient * inputCoefficient(n.inputs[2]);
-            m_contributions[{'K', componentOf(n)}] += -c * n.factor;
-            m_contributions[{'B', componentOf(n)}] += -c * n.secondFactor;
-            m_point = m_point ? m_point : rootOf(n.inputs[0].get());
-            m_rate = m_rate ? m_rate : rootOf(n.inputs[1].get());
+            const SReal coefficientOfTheSeed = coefficient * coefficientOfTheSeedIn(node.inputs[2]);
+            FactorsOfAComponent& factors = m_factorsOfEachComponent[componentOf(node)];
+            addTo(factors.stiffness, -coefficientOfTheSeed * node.factor);
+            addTo(factors.damping, -coefficientOfTheSeed * node.secondFactor);
+
+            m_point = m_point ? m_point : rootVariableOf(node.inputs[0].get());
+            m_rate = m_rate ? m_rate : rootVariableOf(node.inputs[1].get());
             return;
         }
-        case Operation::PullbackDerivative: // geometric stiffness
-            m_contributions[{'K', componentOf(n)}] += -coefficient * inputCoefficient(n.inputs[2]);
-            m_point = m_point ? m_point : rootOf(n.inputs[0].get());
-            if (std::find(m_mappingCotangents.begin(), m_mappingCotangents.end(), n.inputs[1].get()) == m_mappingCotangents.end())
+
+        case Operation::PullbackDerivative:
+        {
+            // the geometric stiffness of a mapping, for a cotangent of its child states
+            addTo(m_factorsOfEachComponent[componentOf(node)].stiffness, -coefficient * coefficientOfTheSeedIn(node.inputs[2]));
+            m_point = m_point ? m_point : rootVariableOf(node.inputs[0].get());
+
+            const Node* cotangent = node.inputs[1].get();
+            auto& cotangents = m_cotangentsOfTheGeometricStiffness;
+            if (std::find(cotangents.begin(), cotangents.end(), cotangent) == cotangents.end())
             {
-                m_mappingCotangents.push_back(n.inputs[1].get());
+                cotangents.push_back(cotangent);
             }
             return;
+        }
 
         default:
-            throw notLowerable(n, "unexpected term");
+            throw cannotBeLowered(node, "unexpected term");
     }
 }
 
-SReal LinearSystem::inputCoefficient(const NodePtr& t) const
+/// The tangent is the seed, multiplied by a coefficient and pushed through the mappings: the coefficient.
+SReal LinearSystem::coefficientOfTheSeedIn(const NodePtr& tangent) const
 {
-    const Node& n = *t;
-    if (t == m_operator.seed()) return 1;
-    switch (n.operation)
+    if (tangent == m_operator.seed())
     {
-        case Operation::Scale: return n.factor * inputCoefficient(n.inputs[0]);
-        case Operation::Project: return inputCoefficient(n.inputs[0]);
-        case Operation::Pushforward: return inputCoefficient(n.inputs[1]);
+        return 1;
+    }
+
+    const Node& node = *tangent;
+    switch (node.operation)
+    {
+        case Operation::Scale:
+            return node.factor * coefficientOfTheSeedIn(node.inputs[0]);
+
+        case Operation::Project:
+            return coefficientOfTheSeedIn(node.inputs[0]);
+
+        case Operation::Pushforward:
+            return coefficientOfTheSeedIn(node.inputs[1]);
+
         case Operation::Join:
         {
-            const SReal c = inputCoefficient(n.inputs.front());
-            for (const auto& piece : n.inputs)
+            const SReal coefficient = coefficientOfTheSeedIn(node.inputs.front());
+            for (const auto& piece : node.inputs)
             {
-                if (std::abs(inputCoefficient(piece) - c) > 1e-12 * std::max<SReal>(1, std::abs(c)))
-                    throw notLowerable(n, "non-uniform input");
+                if (!areEqual(coefficientOfTheSeedIn(piece), coefficient))
+                {
+                    throw cannotBeLowered(node, "non-uniform input");
+                }
             }
-            return c;
+            return coefficient;
         }
+
         default:
-            throw notLowerable(n, "unexpected input");
+            throw cannotBeLowered(node, "unexpected input");
     }
 }
 
-const Node* LinearSystem::rootOf(const Node* n)
+/// The variable of the root states a point (or a rate) comes from, through the maps (or the pushforwards).
+const Node* LinearSystem::rootVariableOf(const Node* pointOrRate)
 {
-    // walk back the maps (points) and the pushforwards (rates) to the root states
-    switch (n->operation)
+    switch (pointOrRate->operation)
     {
-        case Operation::Map: return rootOf(n->inputs[0].get());
-        case Operation::Pushforward: return rootOf(n->inputs[1].get());
+        case Operation::Map:
+            return rootVariableOf(pointOrRate->inputs[0].get());
+
+        case Operation::Pushforward:
+            return rootVariableOf(pointOrRate->inputs[1].get());
+
         case Operation::Join:
-            for (const auto& piece : n->inputs)
+            for (const auto& piece : pointOrRate->inputs)
             {
-                if (piece->operation != Operation::Map && piece->operation != Operation::Pushforward) return piece.get();
+                if (piece->operation != Operation::Map && piece->operation != Operation::Pushforward)
+                {
+                    return piece.get();
+                }
             }
-            return rootOf(n->inputs.front().get());
-        default: return n;
+            return rootVariableOf(pointOrRate->inputs.front().get());
+
+        default:
+            return pointOrRate;
     }
 }
+
+/// One factor per kind of product, shared by all the components.
+void LinearSystem::findTheCommonFactors()
+{
+    // TODO: check that every component of the mapping graph contributes (a component missing in
+    // the expression is still assembled by the LinearSolver)
+    type::vector<std::optional<SReal>> massFactors;
+    type::vector<std::optional<SReal>> dampingFactors;
+    type::vector<std::optional<SReal>> stiffnessFactors;
+    for (const auto& [component, factors] : m_factorsOfEachComponent)
+    {
+        massFactors.push_back(factors.mass);
+        dampingFactors.push_back(factors.damping);
+        stiffnessFactors.push_back(factors.stiffness);
+    }
+
+    m_factors.mass = commonFactorOf(massFactors, "mass");
+    m_factors.damping = commonFactorOf(dampingFactors, "damping");
+    m_factors.stiffness = commonFactorOf(stiffnessFactors, "stiffness");
+}
+
+
+/*****************************************************************************************
+ * Assembly and solution
+ *****************************************************************************************/
 
 void LinearSystem::assemble()
 {
-    if (m_operator.isZero()) return;
+    if (m_operator.isZero())
+    {
+        return;
+    }
 
     // the components hold the linearization: forces, mappings, geometric stiffness
     m_program.linearize(m_operator);
 
-    core::MechanicalParams mp(m_program.mechanicalParams());
+    // the components assemble at the point and the rate of the linearization
+    core::MechanicalParams mechanicalParams(m_program.mechanicalParams());
     if (m_point)
     {
         const auto point = m_program.m_vectors.bindingOf(*m_point);
@@ -197,46 +293,51 @@ void LinearSystem::assemble()
         {
             throw std::logic_error("expression: the operator is linearized at a point which is not a variable of the scene");
         }
-        mp.setX(point->positions);
+        mechanicalParams.setX(point->positions);
     }
     if (m_rate)
     {
-        if (const auto rate = m_program.m_vectors.bindingOf(*m_rate); rate && rate->isInTheScene) mp.setV(rate->derivatives);
-    }
-
-    // the mappings read the cotangent of their geometric stiffness in the force vector of
-    // their child state (f = -c)
-    const core::MultiVecDerivId force = core::vec_id::write_access::force;
-    for (const Node* c : m_mappingCotangents)
-    {
-        const auto& kept = m_program.m_keptValues.at(c);
-        for (auto* state : c->states)
+        const auto rate = m_program.m_vectors.bindingOf(*m_rate);
+        if (rate && rate->isInTheScene)
         {
-            state->vOp(&mp, force.getId(state), core::ConstVecId::null(), kept.derivatives.getId(state), -1.0);
+            mechanicalParams.setV(rate->derivatives);
         }
     }
 
-    mp.setMFactor(m_factors.m);
-    mp.setBFactor(m_factors.b);
-    mp.setKFactor(m_factors.k);
-    mp.setSupportOnlySymmetricMatrix(!m_solver->supportNonSymmetricSystem());
-    m_solver->getLinearSystem()->buildSystemMatrix(&mp);
+    // the mappings read the cotangent of their geometric stiffness in the force vector of their
+    // child states (f = -c)
+    const core::MultiVecDerivId force = core::vec_id::write_access::force;
+    for (const Node* cotangent : m_cotangentsOfTheGeometricStiffness)
+    {
+        const auto& kept = m_program.m_keptValues.at(cotangent);
+        for (auto* state : cotangent->states)
+        {
+            state->vOp(&mechanicalParams, force.getId(state), core::ConstVecId::null(), kept.derivatives.getId(state), -1.0);
+        }
+    }
+
+    mechanicalParams.setMFactor(m_factors.mass);
+    mechanicalParams.setBFactor(m_factors.damping);
+    mechanicalParams.setKFactor(m_factors.stiffness);
+    mechanicalParams.setSupportOnlySymmetricMatrix(!m_solver->supportNonSymmetricSystem());
+    m_solver->getLinearSystem()->buildSystemMatrix(&mechanicalParams);
 }
 
-void LinearSystem::solve(const Field& rhs, const Field& solution)
+void LinearSystem::solve(const Field& rightHandSide, const Field& solution)
 {
     if (solution.node()->operation != Operation::Variable || solution.space() != Space::Tangent)
     {
         throw std::logic_error("expression: the solution of a linear system must be a tangent variable");
     }
-    const auto b = m_program.vectorOf(rhs);
-    const auto u = m_program.vectorOf(solution);
+
+    const core::MultiVecDerivId rightHandSideVector = m_program.vectorOf(rightHandSide);
+    const core::MultiVecDerivId solutionVector = m_program.vectorOf(solution);
 
     auto* system = m_solver->getLinearSystem();
-    system->setSystemSolution(u);
-    system->setRHS(b);
+    system->setSystemSolution(solutionVector);
+    system->setRHS(rightHandSideVector);
     m_solver->solveSystem();
-    system->dispatchSystemSolution(u);
+    system->dispatchSystemSolution(solutionVector);
 
     m_program.variableWasWritten(solution);
 }

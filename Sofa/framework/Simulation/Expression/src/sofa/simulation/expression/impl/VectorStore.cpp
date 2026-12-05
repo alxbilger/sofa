@@ -89,7 +89,7 @@ std::optional<VectorStore::VectorsOfAVariable> VectorStore::bindingOf(const Node
     const auto inTheScene = m_context.bindings().find(&variable);
     if (inTheScene != m_context.bindings().end())
     {
-        return VectorsOfAVariable { inTheScene->second.point, inTheScene->second.deriv, true };
+        return VectorsOfAVariable { inTheScene->second.positions, inTheScene->second.derivatives, true };
     }
 
     return std::nullopt;

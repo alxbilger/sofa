@@ -37,7 +37,7 @@ namespace sofa::component::integrationscheme::backward
  *   R(v) = M (v - v0) / h + g(x(v), v) + r_M M v + r_K H v
  *   A    = dR/dv = (1/h + r_M) M + dg/dv + (h + r_K) H     (up to the neglected terms)
  *
- * where g = grad(Psi, x) is the generalized gradient of the scalar functions of the scene
+ * where g = gradient(Psi, x) is the generalized gradient of the scalar functions of the scene
  * (g = -f) and H = dg/dx. Each Newton iteration solves A dv = -P R(v) with the linked linear
  * solver, whatever it is (assembled or matrix-free), then v += dv.
  * With a single iteration (the default), it is the linearly implicit Euler scheme.
