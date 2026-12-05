@@ -11,7 +11,7 @@ target_link_libraries(${PROJECT_NAME} PUBLIC Sofa.Simulation.Expression)
 
 and add `sofa_find_package(Sofa.Simulation.Expression QUIET REQUIRED)` to the `Config.cmake.in` file of the component. The integration schemes of `Sofa.Component.IntegrationScheme.Backward` are examples.
 
-This guide assumes no prior knowledge of the library, of automatic differentiation, or of the internals of SOFA solvers. Section 1 explains the problem and introduces every concept and word used afterwards. If you already know them, you can jump to [section 3](#3-the-four-objects-of-the-library).
+This guide assumes no prior knowledge of the library, of automatic differentiation, or of the internals of SOFA solvers. Section 1 explains the problem and introduces every concept and word used afterwards. If you already know them, you can jump to [section 3](#3-the-four-objects-of-the-library). To learn by doing, start with the [tutorial](#4-tutorial-learning-the-library-in-seven-lessons).
 
 ---
 
@@ -20,7 +20,7 @@ This guide assumes no prior knowledge of the library, of automatic differentiati
 1. [Why this library?](#1-why-this-library)
 2. [Background: the concepts and the vocabulary](#2-background-the-concepts-and-the-vocabulary)
 3. [The four objects of the library](#3-the-four-objects-of-the-library)
-4. [Tutorial: a first program, step by step](#4-tutorial-a-first-program-step-by-step)
+4. [Tutorial: learning the library in seven lessons](#4-tutorial-learning-the-library-in-seven-lessons)
 5. [Usage guide](#5-usage-guide)
 6. [Inspecting: formulas, plans and tasks](#6-inspecting-formulas-plans-and-tasks)
 7. [Complete example: a Newton backward Euler scheme](#7-complete-example-a-newton-backward-euler-scheme)
@@ -51,21 +51,21 @@ This is error-prone and hard to read: the mathematics of the scheme is buried un
 **The expression library** lets the integration scheme write only the mathematics:
 
 ```cpp
-namespace expr = sofa::simulation::expression;
+namespace expression = sofa::simulation::expression;
 
-expr::Context ctx(mappingGraph);
-auto x = ctx.point();                  // the positions of the scene
-auto E = ctx.potential(x);             // the total energy: nothing is computed yet
-auto g = expr::grad(E, x);             // its gradient (g = -forces)
-auto H = expr::grad(g, x);             // its Hessian (H = -stiffness), computed by the library
+expression::Context context(mappingGraph);
+auto x = context.point();                  // the positions of the scene
+auto E = context.potential(x);             // the total energy: nothing is computed yet
+auto g = expression::gradient(E, x);       // its gradient (g = -forces)
+auto H = expression::gradient(g, x);       // its Hessian (H = -stiffness), computed by the library
 
-expr::Program program(ctx);
+expression::Program program(context);
 SReal energy = program.evaluate(E);    // now the components are called
 ```
 
 The library:
 
-- **derives** the derivatives automatically (`grad`), so you never write a stiffness or a chain rule by hand;
+- **derives** the derivatives automatically (`gradient`), so you never write a stiffness or a chain rule by hand;
 - **evaluates** them on demand by calling the components in the right order, with the right signs;
 - **stores** intermediate vectors and reuses what was already computed;
 - **solves** linear systems with any SOFA linear solver.
@@ -162,7 +162,7 @@ Iterative solvers such as conjugate gradient (`CGLinearSolver`) only need produc
 An **expression** is a description of a computation, not its result. Writing
 
 ```cpp
-auto g = expr::grad(E, x);
+auto g = expression::gradient(E, x);
 ```
 
 computes nothing: it builds a small graph saying "g is the gradient of E with respect to x". The actual computation happens later, when a program runs a statement using it (`program.assign`, `program.evaluate`, ...). This is **lazy evaluation**.
@@ -203,7 +203,7 @@ The library separates **what** is computed (the expressions) from **where it is 
 | `Program` | Runs statements on expressions: compiles them into a plan, allocates vectors, calls the components in the right order, writes values into variables. | **yes** | **yes** |
 | `LinearSystem` | Solves `A u = b` for an operator `A` with any SOFA linear solver. | through the solver | yes |
 
-The functions `grad`, `jvp`, `vjp`, `transpose` and `substitute` transform expressions into new expressions; they never compute values.
+The functions `gradient`, `jacobianVectorProduct`, `vectorJacobianProduct`, `transpose` and `substitute` transform expressions into new expressions; they never compute values.
 
 ### 3.1 Context: the symbolic side
 
@@ -222,7 +222,7 @@ A `Program` is created from a `Context`. It is the only object that touches the 
 - `evaluate(scalar)` computes a number;
 - `linearize(A)` prepares the components for an operator (section 5.5).
 
-`program.run({ ... })` runs several statements together. Each statement also exists as a shortcut: `program.assign(f, -g)` is `program.run({ expr::assign(f, -g) })`.
+`program.run({ ... })` runs several statements together. Each statement also exists as a shortcut: `program.assign(f, -g)` is `program.run({ expression::assign(f, -g) })`.
 
 The first time it sees a list of statements, the program **compiles** it into a **plan**: the list of the calls of components and vector operations to execute, with the vectors they need. The plan is kept, so running the same statements again, e.g. at the next time step, compiles and allocates nothing. You can print a plan to see exactly what is executed (section 6).
 
@@ -235,76 +235,241 @@ A `LinearSystem` connects an operator to a SOFA linear solver. The code is the s
 - The `Context` must outlive the `Program` and the `LinearSystem` built from it.
 - Expressions keep their graph of nodes alive (through a `shared_ptr`).
 - A `Program` keeps its plans and their vectors, and frees the vectors when it is destroyed.
-- Keep the `Context`, the expressions and the `Program` from one time step to the next, like a solver keeps its vectors. Rebuild them only when the scene changes: `ctx.isUpToDate()` tells whether the components of the mapping graph are still the same.
+- Keep the `Context`, the expressions and the `Program` from one time step to the next, like a solver keeps its vectors. Rebuild them only when the scene changes: `context.isUpToDate()` tells whether the components of the mapping graph are still the same.
 
 ---
 
-## 4. Tutorial: a first program, step by step
+## 4. Tutorial: learning the library in seven lessons
 
-This tutorial follows the tests of `test/ExpressionBasics_test.cpp`, which use one state with two DOFs, a force field and a mass. Each test there shows one concept; reading them is a good way to learn.
+This tutorial writes, step by step, the integration scheme of a small scene: two particles joined by a spring. Each lesson adds one idea. At the end, you have a complete implicit Euler time step, in about fifteen lines.
 
-**Step 1: create a context and a variable.**
+All the code of this tutorial is in `test/Tutorial_test.cpp`, one test per lesson, so it is compiled and checked: you can run it, change it, and print what you want.
 
-```cpp
-namespace expr = sofa::simulation::expression;
+**The scene.** Two particles of mass 1, joined by a spring of stiffness 100 and rest length 1. Particle 0 is fixed at the origin. Particle 1 is at `(1.5, 0, 0)`, so the spring is stretched by 0.5, and it moves with velocity `(-1, 0, 0)`. There is no gravity.
 
-expr::Context ctx(mappingGraph);
-const auto x = ctx.point();          // the positions of the scene (vec_id::position)
+```xml
+<CGLinearSolver iterations="100" tolerance="1e-20" threshold="1e-20"/>
+<MechanicalObject name="particles" template="Vec3" position="0 0 0  1.5 0 0" velocity="0 0 0  -1 0 0"/>
+<UniformMass name="mass" vertexMass="1"/>
+<SpringForceField name="spring" spring="0 1 100 0 1"/>   <!-- particles 0 and 1, stiffness 100, damping 0, rest length 1 -->
+<FixedProjectiveConstraint indices="0"/>
 ```
 
-`x` is a variable: a named input, bound here to the position vectors of the scene.
-
-**Step 2: build expressions.**
+Every lesson starts from the mapping graph of this scene, the description of its states and mappings that the library reads:
 
 ```cpp
-const auto E = ctx.potential(x);     // Scalar: total energy
-const auto g = expr::grad(E, x);     // Field (cotangent): gradient = -forces
-const auto H = expr::grad(g, x);     // LinearOperator: Hessian = -stiffness
+namespace expression = sofa::simulation::expression;
+
+sofa::simulation::MappingGraph mappingGraph;
+mappingGraph.build(root.get());
 ```
 
-Nothing was computed. You can print the expressions to see what they mean (section 6):
+### Lesson 1: the energy of the scene
 
 ```cpp
-std::cout << expr::formula(g, "g");   // g = grad mass(x) + grad psi(x)
+expression::Context context(mappingGraph);
+
+const auto x = context.point();      // the positions of the scene
+const auto E = context.potential(x); // the total energy: nothing is computed yet
+
+expression::Program program(context);
+const SReal energy = program.evaluate(E); // calls getPotentialEnergy on the spring and the mass
 ```
 
-**Step 3: run statements.**
+`energy` is 12.5 (= ½ · 100 · 0.5²).
+
+There are two sides in this code:
+
+- the `Context` builds **expressions**: `x` and `E` are descriptions of values, not values. Building them calls no component;
+- the `Program` **computes** them: `evaluate` calls the components.
+
+An expression can be printed as a formula:
 
 ```cpp
-expr::Program program(ctx);
-const SReal energy = program.evaluate(E);    // calls getPotentialEnergy on each force field
-program.assign(ctx.cotangent("f"), -g);      // computes the forces, writes them into vec_id::force
+std::cout << expression::formula(E);
+```
+```
+E = mass(x) + spring(x)
 ```
 
-After `assign`, the force vectors of the scene contain `-g`, exactly as if `computeForce` had been called.
+The mass appears too: in SOFA, a mass is also a force field (gravity). Its energy is 0 here.
 
-**Step 4: apply an operator.**
+### Lesson 2: the forces
+
+The force is minus the gradient of the energy. The library differentiates the energy for you:
 
 ```cpp
-const auto Hv = H(ctx.tangent("v"));         // the Hessian applied to the velocities: a Field
-const SReal n2 = program.squaredNorm(Hv);    // calls addForce, then addDForce
+const auto g = expression::gradient(E, x); // the gradient of the energy: g = -forces
+const auto f = context.cotangent("f");     // the forces of the scene
+
+expression::Program program(context);
+program.assign(f, -g); // calls addForce on the spring and the mass
 ```
 
-Applying an operator to a field gives a field. To compute `Hv`, the force fields must first compute their forces at `x` (`addForce`), because `addDForce` reuses what `addForce` computed.
+After `assign`, the force vector of the scene holds `(50, 0, 0)` on particle 0 and `(-50, 0, 0)` on particle 1, as if the forces had been computed by a classical solver.
 
-Each run computes what it needs: here, the forces are computed again. To compute them only once, run the statements together:
-
-```cpp
-const auto f = ctx.cotangent("f");
-program.run({ expr::assign(f, -g), expr::evaluate(expr::squaredNorm(Hv)) });   // addForce is called once
+```
+g = grad spring(x) + grad mass(x)
 ```
 
-**Step 5: solve a linear system.**
+Two new things:
+
+- `x` and `f` are **variables**: the inputs and the outputs of the computations. `context.point()` is bound to the positions of the scene, `context.cotangent("f")` to its forces. Positions are *points*, forces are *cotangents* (section 2.2).
+- `assign(variable, value)` writes the value of an expression into a variable.
+
+### Lesson 3: moving the scene
 
 ```cpp
-const auto b  = ctx.newCotangent("b");                         // vectors owned by the program
-const auto dv = ctx.newTangent("dv");
-const auto A  = ctx.metric(x) + h * h * H;                     // A = M + h² H
-expr::LinearSystem system(program, A, linearSolver);
-program.run({ expr::assign(b, ctx.project(-g)), expr::linearize(A) });
+const auto x = context.point();
+const auto v = context.tangent(); // the velocities of the scene
+
+expression::Program program(context);
+program.assign(x, expression::retract(x, h * v)); // x <- x + h v
+```
+
+With `h = 0.1`, particle 1 moves to `x = 1.4`.
+
+A point is moved along a tangent with `retract`: `retract(x, t)` is `x + t` for positions, and the right operation for rotations (section 2.2). When the positions of the scene are assigned, the library also updates the mapped states, through the mappings (there is none in this scene).
+
+The right-hand side of `assign` reads `x`, the variable it writes: the library computes the new value first, then writes it.
+
+### Lesson 4: operators
+
+The derivative of the gradient is the Hessian. It is not a vector: it is a **linear operator**, which turns a tangent (a small motion) into a cotangent (a change of force).
+
+```cpp
+const auto H = expression::gradient(g, x); // the Hessian: a LinearOperator, H = -stiffness
+const auto M = context.metric(x);          // the mass
+
+expression::Program program(context);
+const SReal curvature = program.evaluate(expression::dot(H(v), v)); // v^T H v
+const SReal kineticEnergy = 0.5 * program.evaluate(expression::dot(M(v), v));
+```
+
+`curvature` is 100 (the stiffness of the spring, along its direction), `kineticEnergy` is 0.5.
+
+- `H(v)` **applies** the operator to a field: the result is a field (a cotangent), still not computed.
+- `dot(c, t)` pairs a cotangent with a tangent and gives a number, like a force and a velocity give a power.
+- No matrix was built: `H(v)` is computed by `addDForce`, after `addForce`.
+
+```
+H(dx) = hess spring(x) dx + hess mass(x) dx
+M(dt) = M_mass(x) dt
+```
+
+### Lesson 5: running statements together
+
+Each call of the program is a **run**, and each run computes all it needs. Here the gradient is computed twice:
+
+```cpp
+program.assign(f, -g);
+const SReal squaredNormAlone = program.squaredNorm(g); // computes g again
+```
+
+To compute it once, give the program a list of **statements**, run together:
+
+```cpp
+const expression::Statements statements { expression::assign(f, -g), expression::evaluate(expression::squaredNorm(f)) };
+program.run(statements);
+const SReal squaredNorm = program.value(expression::squaredNorm(f));
+```
+
+`assign`, `evaluate` (and `linearize`, next lesson) are the three statements. `program.assign(f, -g)` is a shortcut for `program.run({ expression::assign(f, -g) })`.
+
+The first time a list of statements is run, the program **compiles** it into a **plan**, the list of the calls it makes. You can print it:
+
+```cpp
+std::cout << expression::toString(program.plan(statements));
+```
+```
+f <- -(grad spring(x) + grad mass(x))
+s1 = |f|^2
+    1. resetVec(zero_particles)
+    2. resetVec(f)
+    3. spring.addForce(f: f, x: x, v: zero_particles)
+    4. mass.addForce(f: f, x: x, v: zero_particles)
+    5. s1 = vDot(f, f)
+  where
+    zero_particles = 0
+  5 tasks, 2 component calls, 1 temporary vector (particles: 1)
+```
+
+The forces are computed once, directly in the force vector `f`, and the norm is computed from `f`. The plan is kept: running the same statements again (at the next time step) compiles nothing. Section 6 explains how to read a plan.
+
+### Lesson 6: solving a linear system
+
+One step of the implicit Euler method (the method of `EulerImplicitSolver`) solves
+
+  (M + h² H) dv = −h (g + h H v)
+
+for the change of velocity `dv`. In the library, this is written as it reads:
+
+```cpp
+const auto A = M + h * h * H;
+const auto b = context.newCotangent("b"); // owned by the program
+const auto dv = context.newTangent("dv");
+
+expression::Program program(context);
+expression::LinearSystem system(program, A, linearSolver);
+
+program.run({ expression::assign(b, context.project(-h * (g + h * H(v)))), expression::linearize(A) });
 system.assemble();
-system.solve(b, dv);                                           // dv = A⁻¹ b
+system.solve(b, dv);
+
+program.run({ expression::assign(v, v + dv) });
 ```
+
+The velocity of particle 1 becomes −3; particle 0 stays fixed.
+
+- `b` and `dv` are variables **owned by the program**: temporary vectors of the solver, not vectors of the scene.
+- `context.project` applies the projective constraints: the fixed particle gets no force and no motion.
+- `linearize(A)` prepares the components for `A` (they compute their stiffness at `x`). It is run with the right-hand side, which needs the same data, so that it is computed once.
+- `LinearSystem` gives `A` to any SOFA linear solver. Here `CGLinearSolver` works matrix-free; with `SparseLDLSolver`, which assembles a matrix, the code is the same.
+
+```
+A(seed) = M_mass(x) seed + 0.01*(hess spring(x) seed + hess mass(x) seed)
+```
+
+### Lesson 7: a time step, run many times
+
+A solver builds its expressions once, and runs them at each time step:
+
+```cpp
+// built once, e.g. in the init() of the solver
+expression::Context context(mappingGraph);
+const auto x = context.point();
+const auto v = context.tangent();
+const auto g = expression::gradient(context.potential(x), x);
+const auto H = expression::gradient(g, x);
+const auto A = context.metric(x) + h * h * H;
+const auto b = context.newCotangent("b");
+const auto dv = context.newTangent("dv");
+
+expression::Program program(context);
+expression::LinearSystem system(program, A, linearSolver);
+
+const expression::Statements rightHandSide { expression::assign(b, context.project(-h * (g + h * H(v)))),
+                                             expression::linearize(A) };
+const expression::Statements update { expression::assign(v, v + dv),
+                                      expression::assign(x, expression::retract(x, h * v)) };
+
+// at each time step
+program.run(rightHandSide);
+system.assemble();
+system.solve(b, dv);
+program.run(update);
+```
+
+This is a complete implicit Euler scheme: the test runs three steps and compares them with the same computation done by hand on the elongation of the spring. In `update`, the second statement reads `v` after the first one wrote it: the statements of a run are executed in order.
+
+Keep the `Context`, the expressions and the `Program` from one step to the next: the plans are compiled at the first step only. If the scene changes (e.g. a component is added), `context.isUpToDate()` returns false: build them again.
+
+### Going further
+
+- Section 5 lists all the expressions and the statements.
+- Section 6 shows how to read formulas and plans, to see what is computed and how.
+- Section 7 writes a Newton method for the backward Euler scheme, where the forces are evaluated at the end of the step: it uses `substitute` to write the residual as a function of the velocity.
+- `test/ExpressionBasics_test.cpp` has one small test per feature of the library.
 
 ---
 
@@ -315,11 +480,11 @@ system.solve(b, dv);                                           // dv = A⁻¹ b
 A **variable** is a named input of expressions. It is either **bound** to vectors of the scene, or **owned** by the program:
 
 ```cpp
-auto x  = ctx.point("x", xResult);   // bound to a vector of the scene (default: vec_id::position)
-auto v  = ctx.tangent("v", vResult); // bound to a vector of the scene (default: vec_id::velocity)
-auto f  = ctx.cotangent("f");        // bound to a vector of the scene (default: vec_id::force)
-auto x0 = ctx.newPoint("x0");        // owned by the Program, zero until assigned
-auto dv = ctx.newTangent("dv");      // owned by the Program, zero until assigned
+auto x  = context.point("x", xResult);   // bound to a vector of the scene (default: vec_id::position)
+auto v  = context.tangent("v", vResult); // bound to a vector of the scene (default: vec_id::velocity)
+auto f  = context.cotangent("f");        // bound to a vector of the scene (default: vec_id::force)
+auto x0 = context.newPoint("x0");        // owned by the Program, zero until assigned
+auto dv = context.newTangent("dv");      // owned by the Program, zero until assigned
 ```
 
 - Bound variables are how the solver reads and writes the scene: other components (collision, rendering) see these vectors.
@@ -333,26 +498,26 @@ Variables are identified by their name within a `Context`: two calls with the sa
 
 | Expression | Type | Meaning |
 |---|---|---|
-| `ctx.potential(x)`, `ctx.potential(x, r)` | `Scalar` | E(x; r) = Σₖ ψₖ(φₖ(x); Jₖ(x) r): sum of the force fields, through the mappings |
-| `expr::grad(E, x)` | `Field` (cotangent) | gradient g = ∂E/∂x (= −forces) |
-| `expr::grad(g, x)` | `LinearOperator` | Hessian H = ∂g/∂x (= −stiffness) |
-| `expr::grad(g, r)` | `LinearOperator` | ∂g/∂r (= −damping) |
-| `ctx.metric(x)` | `LinearOperator` | metric M(x) = Σₖ Jₖᵀ Mₖ Jₖ (mass) |
+| `context.potential(x)`, `context.potential(x, r)` | `Scalar` | E(x; r) = Σₖ ψₖ(φₖ(x); Jₖ(x) r): sum of the force fields, through the mappings |
+| `expression::gradient(E, x)` | `Field` (cotangent) | gradient g = ∂E/∂x (= −forces) |
+| `expression::gradient(g, x)` | `LinearOperator` | Hessian H = ∂g/∂x (= −stiffness) |
+| `expression::gradient(g, r)` | `LinearOperator` | ∂g/∂r (= −damping) |
+| `context.metric(x)` | `LinearOperator` | metric M(x) = Σₖ Jₖᵀ Mₖ Jₖ (mass) |
 | `A(t)` | `Field` | applies an operator to a field |
 | `a + b`, `a - b`, `-a`, `s * a` | same type | linear combinations of scalars, fields and operators |
-| `expr::retract(x, t)` | `Field` (point) | x ⊕ t: a point moved along a tangent |
-| `expr::dot(c, t)` | `Scalar` | ⟨c, t⟩: a cotangent applied to a tangent, e.g. a work (force × displacement) or a power (force × velocity). The order of the arguments does not matter; two tangents or two cotangents cannot be paired (that would need a metric) |
-| `expr::squaredNorm(u)` | `Scalar` | Euclidean squared norm of a tangent or a cotangent, e.g. for a convergence test; it has no derivative (it depends on the coordinates): use `dot` in a scalar to differentiate |
-| `expr::substitute(e, var, value)` | same type | `e` where `var` is replaced by `value` |
-| `ctx.project(f)` | `Field` | projection onto the admissible directions (projective constraints) |
-| `expr::jvp`, `expr::vjp`, `expr::transpose` | | forward product, reverse product, transposed operator |
+| `expression::retract(x, t)` | `Field` (point) | x ⊕ t: a point moved along a tangent |
+| `expression::dot(c, t)` | `Scalar` | ⟨c, t⟩: a cotangent applied to a tangent, e.g. a work (force × displacement) or a power (force × velocity). The order of the arguments does not matter; two tangents or two cotangents cannot be paired (that would need a metric) |
+| `expression::squaredNorm(u)` | `Scalar` | Euclidean squared norm of a tangent or a cotangent, e.g. for a convergence test; it has no derivative (it depends on the coordinates): use `dot` in a scalar to differentiate |
+| `expression::substitute(e, var, value)` | same type | `e` where `var` is replaced by `value` |
+| `context.project(f)` | `Field` | projection onto the admissible directions (projective constraints) |
+| `expression::jacobianVectorProduct`, `expression::vectorJacobianProduct`, `expression::transpose` | | forward product, reverse product, transposed operator |
 
 `substitute` is how a solver expresses that a variable depends on another. Write a residual with a point variable `x`, then make the point a function of the unknown `v`:
 
 ```cpp
 auto R  = M(v - v0) / h + g;                                // written in terms of x
-auto Rv = expr::substitute(R, x, expr::retract(x0, h * v)); // now a function of v only
-auto A  = expr::grad(Rv, v);                                // includes dx/dv = h through the retraction
+auto Rv = expression::substitute(R, x, expression::retract(x0, h * v)); // now a function of v only
+auto A  = expression::gradient(Rv, v);                                // includes dx/dv = h through the retraction
 ```
 
 ### 5.3 Missing rules
@@ -361,19 +526,19 @@ Some derivatives are not provided by the components: third derivatives, ∂M/∂
 
 ```cpp
 sofa::type::vector<std::string> neglected;
-auto H = expr::grad(g, x, { expr::MissingRulePolicy::Neglect, &neglected });
+auto H = expression::gradient(g, x, { expression::MissingRulePolicy::Neglect, &neglected });
 ```
 
 ### 5.4 Running statements
 
 ```cpp
-expr::Program program(ctx);
+expression::Program program(context);
 program.mechanicalParams().setDt(dt);   // parameters forwarded to the components
 
-program.run({ expr::assign(f, -g),                      // writes the forces into vec_id::force
-              expr::assign(b, ctx.project(-R)),         // the right-hand side
-              expr::evaluate(expr::squaredNorm(b)) });  // a number
-SReal res = program.value(expr::squaredNorm(b));        // read after the run
+program.run({ expression::assign(f, -g),                      // writes the forces into vec_id::force
+              expression::assign(b, context.project(-R)),         // the right-hand side
+              expression::evaluate(expression::squaredNorm(b)) });  // a number
+SReal res = program.value(expression::squaredNorm(b));        // read after the run
 ```
 
 The shortcuts run a single statement:
@@ -381,7 +546,7 @@ The shortcuts run a single statement:
 ```cpp
 SReal e = program.evaluate(E);          // run({ evaluate(E) }), and its value
 SReal n = program.squaredNorm(b);       // evaluate(squaredNorm(b))
-program.assign(x, expr::retract(x0, h * v));
+program.assign(x, expression::retract(x0, h * v));
 ```
 
 What a run does:
@@ -398,8 +563,8 @@ The plan of a list of statements is compiled the first time, and reused when the
 ### 5.5 Solving linear systems
 
 ```cpp
-expr::LinearSystem system(program, A, l_linearSolver.get());
-program.run({ expr::assign(b, rhs), expr::linearize(A) });
+expression::LinearSystem system(program, A, l_linearSolver.get());
+program.run({ expression::assign(b, rhs), expression::linearize(A) });
 system.assemble();          // the solver builds its system (matrix or matrix-free)
 system.solve(b, dv);        // dv <- A^-1 b ; b is a cotangent variable, dv a tangent variable
 ```
@@ -410,8 +575,8 @@ SOFA linear solvers understand operators of the form **A = m M + b B + k K**: a 
 
 Two requirements:
 
-- **Projection.** The projective constraints are applied by the linear system. An outer `project` in `A` is accepted, and `rhs` should be projected with `ctx.project`.
-- **Linearization point in the scene.** The **linearization point** is the point (and rate) at which the derivatives in `A` are taken. Components assemble their matrices at their current state, so this point must be a variable of the scene (e.g. `x = ctx.point(...)`), and `A` must be written in terms of it. Otherwise `assemble()` throws.
+- **Projection.** The projective constraints are applied by the linear system. An outer `project` in `A` is accepted, and `rhs` should be projected with `context.project`.
+- **Linearization point in the scene.** The **linearization point** is the point (and rate) at which the derivatives in `A` are taken. Components assemble their matrices at their current state, so this point must be a variable of the scene (e.g. `x = context.point(...)`), and `A` must be written in terms of it. Otherwise `assemble()` throws.
 
 ---
 
@@ -421,7 +586,7 @@ There are three views of a computation, for three questions:
 
 | Call | Shows |
 |---|---|
-| `expr::formula(e, "name")` | **what** is computed, in mathematical notation |
+| `expression::formula(e, "name")` | **what** is computed, in mathematical notation |
 | `toString(program.plan({ statements }))` | **how** it is computed: the calls of components and the vector operations, in the order they are executed, with their arguments and factors |
 | `tasksToString(program.plan({ statements }))` | **in which order** it must be computed: for each operation, the operations it must wait for (section 6.3) |
 
@@ -429,7 +594,7 @@ There are three views of a computation, for three questions:
 
 All outputs are ASCII, so they can go in any log. `NewtonBackwardEulerIntegrationScheme` prints the formulas of its residual and its Newton operator when `printLog` is on.
 
-The examples below use the scene of section 2.1 (`X --phi--> Y`, force fields `psi1` on X and `psi2` on Y) and the Hessian `H = grad(grad(potential(x), x), x)`.
+The examples below use the scene of section 2.1 (`X --phi--> Y`, force fields `psi1` on X and `psi2` on Y) and the Hessian `H = gradient(gradient(potential(x), x), x)`.
 
 ### 6.1 `formula`: the mathematics
 
@@ -467,7 +632,7 @@ Names of the components are their SOFA names (or their class names if they have 
 
 ### 6.2 `plan`: the operations executed
 
-The plan of `program.run({ expr::assign(f, H(v)) })`, as printed by `expr::toString(program.plan({ expr::assign(f, H(v)) }))`:
+The plan of `program.run({ expression::assign(f, H(v)) })`, as printed by `expression::toString(program.plan({ expression::assign(f, H(v)) }))`:
 
 ```
 f <- J_phi(x)^T hess psi2(y) v_y + dJ_phi(x)^T[grad psi2(y)] v + hess psi1(x) v
@@ -540,7 +705,7 @@ The examples below use the scenes of the tests (`ExpressionBasics_test.cpp`, `Ex
 #### Example 1: two forces added into the same vector
 
 ```cpp
-expr::tasksToString(program.plan({ expr::assign(f, -grad(ctx.potential(x), x)) }))
+expression::tasksToString(program.plan({ expression::assign(f, -gradient(context.potential(x), x)) }))
 ```
 
 ```
@@ -569,7 +734,7 @@ Why does 4 wait for 3? Both add into `f`. The order of a sum does not matter mat
 `velocity` and `v` are two variables bound to the same vector of the scene (the velocity). `v0` and `w` are vectors owned by the program.
 
 ```cpp
-expr::tasksToString(program.plan({ expr::assign(v0, velocity), expr::assign(v, 2 * w) }))
+expression::tasksToString(program.plan({ expression::assign(v0, velocity), expression::assign(v, 2 * w) }))
 ```
 
 ```
@@ -674,18 +839,18 @@ The tasks are not run in parallel yet: the program still runs them in the order 
 
 ```cpp
 // expressions, built once
-x  = ctx.point("x", xResult);  v  = ctx.tangent("v", vResult);  f = ctx.cotangent("f");
-x0 = ctx.newPoint("x0");       v0 = ctx.newTangent("v0");       dv = ctx.newTangent("dv");
-b  = ctx.newCotangent("b");
+x  = context.point("x", xResult);  v  = context.tangent("v", vResult);  f = context.cotangent("f");
+x0 = context.newPoint("x0");       v0 = context.newTangent("v0");       dv = context.newTangent("dv");
+b  = context.newCotangent("b");
 
-const auto g = expr::grad(ctx.potential(x, v), x);
-const auto M = ctx.metric(x);
-const auto R = (1 / h) * M(v - v0) + g + rM * M(v) + rK * expr::grad(g, x, neglect)(v);
-xOfV  = expr::retract(x0, h * v);                       // the point, as a function of v
-A     = expr::substitute(expr::grad(expr::substitute(R, x, xOfV), v, neglect), xOfV, x);
+const auto g = expression::gradient(context.potential(x, v), x);
+const auto M = context.metric(x);
+const auto R = (1 / h) * M(v - v0) + g + rM * M(v) + rK * expression::gradient(g, x, neglect)(v);
+xOfV  = expression::retract(x0, h * v);                       // the point, as a function of v
+A     = expression::substitute(expression::gradient(expression::substitute(R, x, xOfV), v, neglect), xOfV, x);
 force = -g;
-rhs   = ctx.project(-R);
-system = std::make_unique<expr::LinearSystem>(program, A, linearSolver);
+rhs   = context.project(-R);
+system = std::make_unique<expression::LinearSystem>(program, A, linearSolver);
 
 // time step
 program.run({ assign(x0, position), assign(v0, velocity), assign(v, v0), assign(x, xOfV) });
@@ -749,13 +914,13 @@ whose gradient is `h R(v)`. Each Newton step can then be checked: Φ must decrea
 With `dot`, the scheme writes Φ, and the library derives everything else:
 
 ```cpp
-const auto E = ctx.potential(x);
-const auto M = ctx.metric(x);
-phi = 0.5 * expr::dot(M(v - v0), v - v0) + E;                     // + Rayleigh damping terms
-const auto G = expr::grad(expr::substitute(phi, x, xOfV), v, neglect);  // gradient: h R
-A     = expr::substitute(expr::grad(G, v, neglect), xOfV, x);     // Hessian: symmetric
-rhs   = ctx.project(-expr::substitute(G, xOfV, x));
-slope = -1 * expr::dot(b, dv);                                    // derivative of phi along dv
+const auto E = context.potential(x);
+const auto M = context.metric(x);
+phi = 0.5 * expression::dot(M(v - v0), v - v0) + E;                     // + Rayleigh damping terms
+const auto G = expression::gradient(expression::substitute(phi, x, xOfV), v, neglect);  // gradient: h R
+A     = expression::substitute(expression::gradient(G, v, neglect), xOfV, x);     // Hessian: symmetric
+rhs   = context.project(-expression::substitute(G, xOfV, x));
+slope = -1 * expression::dot(b, dv);                                    // derivative of phi along dv
 ```
 
 With `printLog` (a Neo-Hookean beam, h = 0.04):
@@ -791,7 +956,7 @@ This section is for those who want to modify the library. It uses some compiler 
 
 An expression is a DAG of immutable `Node`s, owned by a `Graph`. Each node has:
 
-- an `Operation` (operation):
+- an `Operation`:
   - leaves: `Variable`, `Zero`, `Constant`;
   - structural: `Join`, `Sum`, `Scale`, `Retract`, `Project`, `SquaredNorm`, `Dot`;
   - component calls: `Map`, `Pushforward`, `Pullback`, `PullbackDerivative`, `Value`, `Gradient`, `GradientDerivative`, `MetricProduct`;
@@ -804,12 +969,12 @@ Every component-call node is one call to a virtual method of a component.
 
 **Hash-consing.** The graph keeps a table of its nodes, keyed by (operation, space, component, inputs, states, factors, name). Building a node identical to an existing one returns the existing one. Identical sub-expressions are therefore shared automatically (*common-subexpression elimination*). This is also how a derivative shares the computation of the function it derives: the `Gradient` node inside the Hessian is the same object as the one in `g`.
 
-**Canonicalization.** The builders simplify as they build:
+**Canonicalization.** The builders (`Graph::sum`, `Graph::scale`, ...) simplify as they build:
 
 - `scale(1, n) = n`, `scale(a, scale(b, n)) = scale(ab, n)`, `scale(a, 0) = 0`;
 - zeros are dropped from sums;
 - like terms are collected: `a n + b n = (a + b) n`, and two derivatives of the gradient of the same force field, at the same point and in the same direction, become one: `a hess psi t + b d_r grad psi t = (a hess + b d_r grad) psi t`, i.e. one call of `addDForce` with a kFactor and a bFactor;
-- a nested sum is expanded only if it has a term in common with the rest of the sum; otherwise it is kept, so that a shared sum is computed once;
+- a nested sum is expanded only if it has a term in common with the rest of the sum; otherwise it is kept, so that a shared sum is computed once (`Graph::collectLikeTerms`);
 - linear operations pull scales out of their linear argument, and return zero for a zero argument.
 
 Differentiation therefore produces no trivially redundant terms.
@@ -825,41 +990,48 @@ A linearization edge is never differentiated. The compiler makes sure the compon
 
 ### 8.2 Building the scene functions (`Context.cpp`)
 
-`potential(x, r)` walks the mapping graph from the roots down:
+The context builds the functions of the scene by walking the mapping graph, in two directions:
 
-- it builds `Map` and `Pushforward` nodes, giving the point and the rate on every state;
-- it adds one `Value` node per force field, on the inputs of its state;
-- it sums them.
+- `pushforwardToAllStates` goes from the root states down to the leaves. It gives the point (with `Map` nodes) and a tangent (with `Pushforward` nodes) on every state;
+- `pullbackToTheRootStates` goes from the leaves up to the root states. On each mapping, it sums the cotangents of the child states, and pulls them back to the parents with a `Pullback` node.
 
-`metric(x)` builds Σ Jᵀ M J through pushforwards, `MetricProduct` nodes and pullbacks. It returns a `LinearOperator` whose input is a fresh variable.
+With them:
 
-### 8.3 Differentiation (`impl/Rules.h`, `Differentiation.cpp`)
+- `potential(x, r)` pushes the point and the rate to all the states, adds one `Value` node per force field, on the point and the rate of its states, and sums them;
+- `metric(x)` pushes a new tangent variable (the seed) to all the states, adds one `MetricProduct` node per mass, and pulls the products back: Σ Jᵀ M J. It returns a `LinearOperator`.
 
-All the calculus is in one rule table (`jvpRule`, `vjpRule`). Each operation lists its forward rule (JVP) and its reverse rule (VJP), in terms of other operations of the IR. Notation: `dx` is the change of input x in forward mode; `ct` is the cotangent coming from the output in reverse mode; `GD⟨a,b⟩` is `GradientDerivative` with factor a on `hess` and b on `d_r grad`.
+### 8.3 Differentiation (`impl/Rules.cpp`, `Differentiation.cpp`)
 
-| operation | forward (JVP) | reverse (VJP) |
+All the calculus is in two functions of `impl/Rules.cpp`, each one a `switch` over the operations:
+
+- `forwardRule(graph, node, inputTangents)` gives the tangent of the output of a node from the tangents of its inputs;
+- `reverseRule(graph, node, outputCotangent)` gives the contribution of the cotangent of the output to the cotangent of each input. A contribution which has no rule carries the reason instead (`ReverseRuleContribution::missing`).
+
+The rules are written with other operations of the graph. Notation: `dx` is the tangent of the input x; `w` is the cotangent of the output; `GD⟨a,b⟩` is `GradientDerivative` with the factor a on `hess` and b on `d_r grad`; `s` is the constant cotangent of a scalar.
+
+| operation | forward rule | reverse rule |
 |---|---|---|
-| `Retract(x, t)` | dx + dt | x ← ct, t ← ct |
-| `Project(u)` | Project(du) | u ← Project(ct) |
-| `Map(x)` | Pushforward(x, dx) | x ← Pullback(x, ct) |
-| `Pushforward(x, t)` | Pushforward(x, dt); wrt x: none | t ← Pullback(x, ct) |
-| `Pullback(x, c)` | Pullback(x, dc) + PullbackDerivative(x, c, dx) | c ← Pushforward(x, ct); x ← PullbackDerivative(x, c, ct) |
+| `Retract(x, t)` | dx + dt | x ← w, t ← w |
+| `Project(u)` | Project(du) | u ← Project(w) |
+| `Map(x)` | Pushforward(x, dx) | x ← Pullback(x, w) |
+| `Pushforward(x, t)` | Pushforward(x, dt); with respect to x: none | t ← Pullback(x, w) |
+| `Pullback(x, c)` | Pullback(x, dc) + PullbackDerivative(x, c, dx) | c ← Pushforward(x, w); x ← PullbackDerivative(x, c, w) |
 | `Value(y, r)` | ⟨Gradient(y, r), dy⟩ | y ← s · Gradient(y, r) |
 | `Dot(c, t)` | ⟨dc, t⟩ + ⟨c, dt⟩ | c ← s · t, t ← s · c |
-| `Gradient(y, r)` | GD⟨1,0⟩(dy) + GD⟨0,1⟩(dr) | y ← GD⟨1,0⟩(ct), r ← GD⟨0,1⟩(ct) |
-| `GradientDerivative⟨a,b⟩(t)` | GD⟨a,b⟩(dt); wrt y, r: none (third order) | t ← GD⟨a,b⟩(ct) |
-| `MetricProduct(y, t)` | MP(y, dt); wrt y: none | t ← MP(y, ct) |
+| `Gradient(y, r)` | GD⟨1,0⟩(dy) + GD⟨0,1⟩(dr) | y ← GD⟨1,0⟩(w), r ← GD⟨0,1⟩(w) |
+| `GradientDerivative⟨a,b⟩(t)` | GD⟨a,b⟩(dt); with respect to y, r: none (third order) | t ← GD⟨a,b⟩(w) |
+| `MetricProduct(y, t)` | MetricProduct(y, dt); with respect to y: none | t ← MetricProduct(y, w) |
 
 "none" is a missing rule. Some reverse rules use the symmetry of second derivatives.
 
-The sweeps are generic:
+The two sweeps of `Differentiation.cpp` only walk the graph and call the rules:
 
-- `grad(Scalar, x)` is a **reverse sweep** started with 1. It visits the DAG from the output to the inputs and accumulates cotangents.
-- `grad(Field, x)` is a **forward sweep** started with a fresh tangent variable `dx#k` (the *seed*). It returns a `LinearOperator`.
+- `forwardSweep` visits the nodes from the inputs to the output, and gives each node its tangent. `gradient(Field, x)` starts it with a new tangent variable `dx#k` (the *seed*), and returns a `LinearOperator`;
+- `reverseSweep` visits the nodes from the output to the inputs. Each node sums the contributions it received, and gives a contribution to each of its inputs. `gradient(Scalar, x)` starts it with the cotangent 1.
 
-Sub-expressions that don't depend on the differentiation variable are not differentiated (*pruning*). This is why `grad(g, r)` only keeps the rate-dependent terms.
+The nodes which don't depend on the variable of differentiation are skipped (*pruning*). This is why `gradient(g, r)` only keeps the terms depending on the rate.
 
-The table contains everything a gradient and a Hessian need. A third-order request finds no rule and throws, unless `MissingRulePolicy::Neglect` is used.
+The rules contain everything a gradient and a Hessian need. A third-order request finds no rule and throws, unless `MissingRulePolicy::Neglect` is used.
 
 ### 8.4 Linear operators
 
@@ -913,23 +1085,25 @@ The work is split in two:
 
 ### 8.6 Lowering an operator to a linear solver (`LinearSystem.cpp`)
 
-At construction, `LinearSystem` recognizes the structure of `A` by walking its expression:
+A SOFA linear solver knows the operators A = m M + b B + k K. At construction, `LinearSystem` finds the factors m, b and k (`LinearSystem::Factors`: `mass`, `damping`, `stiffness`) in the expression of `A`:
 
-- On the **output side**, it goes through `Sum`, `Join`, `Scale`, `Project` and `Pullback`. The linear system assembles through the mappings and applies the projection itself.
-- It accepts three kinds of **leaves**:
-  - `MetricProduct` contributes to **M**;
-  - `GradientDerivative⟨a,b⟩` contributes −a to **K** and −b to **B**;
-  - `PullbackDerivative` contributes to **K** (geometric stiffness).
-- On the **input side**, it accepts `Scale`, `Pushforward`, `Project` and `Join` down to the seed. The product of the scales gives the coefficient.
+1. `recognizeTerm` walks the output side of `A`, through `Sum`, `Join`, `Scale`, `Project` and `Pullback` (the linear system assembles through the mappings, and applies the projection itself). The product of the scales is the coefficient of the term. It accepts three kinds of terms:
+   - `MetricProduct` contributes to the factor of **M**;
+   - `GradientDerivative⟨a,b⟩` contributes −a to the factor of **K** and −b to the factor of **B** (the signs of SOFA: K = −H);
+   - `PullbackDerivative` contributes to the factor of **K** (geometric stiffness). Its cotangent is recorded: the mapping will need it.
 
-Coefficients are accumulated per component and per kind. Each kind must have a single value across components; that value is the factor passed to the solver.
+   Any other term throws, with the term that does not fit.
+2. `coefficientOfTheSeedIn` walks the input side of each term, through `Scale`, `Pushforward`, `Project` and `Join`, down to the seed. The product of the scales multiplies the coefficient.
+3. The factors are added per component. `findTheCommonFactors` checks that all the components having a product of a kind have the same factor: it is the factor passed to the solver.
+
+`rootVariableOf` finds the point (and the rate) at which `A` is linearized, through the `Map` nodes.
 
 `assemble()` then:
 
 1. linearizes `A` (`Program::linearize`), unless a run already did it;
-2. sets the mechanical parameters to the scene vectors holding the linearization point;
-3. writes the cotangents read by the geometric stiffness into the force vectors of the mapped states;
-4. calls `LinearSolver::getLinearSystem()->buildSystemMatrix(mparams)` with (m, b, k).
+2. sets the mechanical parameters to the vectors of the scene holding the point of the linearization;
+3. writes the cotangents of the geometric stiffness into the force vectors of the mapped states (the mappings read them there);
+4. calls `LinearSolver::getLinearSystem()->buildSystemMatrix(mechanicalParams)` with (m, b, k).
 
 `solve(b, u)` calls `setSystemSolution`, `setRHS`, `solveSystem` and `dispatchSystemSolution`: the same calls for every solver. `b` and `u` are variables: the solver reads and writes their vectors directly.
 
@@ -942,7 +1116,7 @@ Coefficients are accumulated per component and per kind. Each kind must have a s
 - **Cotangents on mapped states.** `assign` writes the cotangents on the root states only; the mapped states' force vectors are not updated, except for the geometric stiffness.
 - **Neglected terms.** ∂M/∂x, the dependence of mapped rates on the point, and third derivatives have no rule. They throw by default and are listed with `Neglect`.
 - **Retract** uses an identity differential, which is exact for vector spaces and first-order for rigid frames.
-- **Parameters.** `grad(forces, parameters)` needs a parameter `Variable` kind, operations for the derivatives with respect to parameters, and an extension of the force field API.
+- **Parameters.** `gradient(forces, parameters)` needs a parameter `Variable` kind, operations for the derivatives with respect to parameters, and an extension of the force field API.
 - **Performance.** Plans are compiled once, linear combinations are fused into the component calls, and the temporary vectors are reused. Not done yet:
   - no parallel execution of independent tasks: the dependencies are computed (section 6.3), but the executor is sequential;
   - `aM + bB + cK` calls `addMDx` and `addDForce` (with kFactor and bFactor) separately, where SOFA solvers call `addMBKdx` once;
@@ -965,7 +1139,7 @@ The module is in `Sofa/framework/Simulation/Expression`. The sources are in `src
 | `Expressions.h` | umbrella header: include this one |
 | `Expression.h/.cpp` | handles `Scalar` / `Field` / `LinearOperator`, arithmetic, `retract`, `dot`, `squaredNorm`, `substitute` |
 | `Context.h/.cpp` | variables, `potential`, `metric`, `project`, built from a `MappingGraph` |
-| `Differentiation.h/.cpp` | `grad`, `jvp`, `vjp`, `transpose`: forward and reverse sweeps; `DiffOptions`, `MissingRulePolicy` |
+| `Differentiation.h/.cpp` | `gradient`, `jacobianVectorProduct`, `vectorJacobianProduct`, `transpose`: forward and reverse sweeps; `DifferentiationOptions`, `MissingRulePolicy` |
 | `Statement.h/.cpp` | statements: `assign`, `evaluate`, `linearize` |
 | `Program.h/.cpp` | runs statements: the plans, the executor (the only code calling SOFA), the versions of the variables and the linearizations |
 | `LinearSystem.h/.cpp` | lowering of an operator to a SOFA `LinearSolver` |
@@ -979,6 +1153,7 @@ The module is in `Sofa/framework/Simulation/Expression`. The sources are in `src
 | `impl/Dependencies.h/.cpp` | the order between the tasks of a plan (`dependenciesOf`): what each task waits for |
 | `impl/VectorStore.h/.cpp` | the vectors of a program: of the variables, temporary, kept |
 | `test/ExpressionBasics_test.cpp` | small tests, one concept each, on a single state: **start here** |
+| `test/Tutorial_test.cpp` | the code of the tutorial (section 4), one test per lesson |
 | `test/Expression_test.cpp` | tests on a mapped scene (`X --SquareMapping--> Y`), checked against analytic values |
 
 ---
@@ -1027,6 +1202,7 @@ The module is in `Sofa/framework/Simulation/Expression`. The sources are in `src
 | retraction | x ⊕ t: a point moved along a tangent |
 | reverse mode (VJP) | differentiation that pulls a cotangent from the output to the inputs: Jᵀ c |
 | root state | a state not computed from another one; holds the unknowns |
+| rule | the derivative of one operation, written with other operations (`forwardRule`, `reverseRule`) |
 | scalar function | psi(y; r): a force field seen as a function giving an energy |
 | seed | the input variable of a `LinearOperator` (`dx`, `dv`, ...) |
 | stage | the tasks that only wait for tasks of the previous stages: they could run at the same time |

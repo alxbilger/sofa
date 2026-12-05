@@ -5,6 +5,7 @@ project(Sofa.Simulation.Expression_test)
 set(SOURCE_FILES
     ExpressionBasics_test.cpp
     Expression_test.cpp
+    Tutorial_test.cpp
 )
 
 add_executable(${PROJECT_NAME} ${SOURCE_FILES})
