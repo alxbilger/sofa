@@ -34,7 +34,7 @@ namespace sofa::simulation::expression
 {
 
 /**
- * @brief Linear system A u = b, with A a LinOp, solved by a SOFA LinearSolver.
+ * @brief Linear system A u = b, with A a LinearOperator, solved by a SOFA LinearSolver.
  *
  * The caller does not know how the solver works (assembled matrix, matrix-free iterations,
  * direct or iterative): the operator is lowered to the interface every LinearSolver already
@@ -56,7 +56,7 @@ namespace sofa::simulation::expression
 class SOFA_SIMULATION_EXPRESSION_API LinearSystem
 {
 public:
-    LinearSystem(Program& program, LinOp op, core::behavior::LinearSolver* solver);
+    LinearSystem(Program& program, LinearOperator linearOperator, core::behavior::LinearSolver* solver);
 
     /// Builds the system of the solver. The operator is linearized first, unless a run of the
     /// program already did it (see Program::linearize).
@@ -79,7 +79,7 @@ private:
     static const Node* rootOf(const Node* n);
 
     Program& m_program;
-    LinOp m_op;
+    LinearOperator m_operator;
     core::behavior::LinearSolver* m_solver { nullptr };
 
     Factors m_factors;

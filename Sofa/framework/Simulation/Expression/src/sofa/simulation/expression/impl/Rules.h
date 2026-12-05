@@ -32,7 +32,7 @@
  * Rule table (x: point, t: tangent, c: cotangent, r: rate, J = dphi/dx, g = generalized
  * gradient of psi). "-" means no rule: asking for it is an error (or a neglected term).
  *
- * | op                          | forward (JVP)                               | reverse (VJP)                         |
+ * | operation                   | forward (JVP)                               | reverse (VJP)                         |
  * |-----------------------------|---------------------------------------------|---------------------------------------|
  * | Retract(x, t)               | dx + dt  (identity differential)            | x <- ct, t <- ct                      |
  * | Project(u)                  | Project(du)                                 | u <- Project(ct)  (P symmetric)       |
@@ -41,7 +41,7 @@
  * | Pullback(x, c)              | Pullback(x, dc) + PullbackDerivative(x,c,dx)| c <- Pushforward(x, ct)               |
  * |                             |                                             | x <- PullbackDerivative(x, c, ct) (*) |
  * | PullbackDerivative(x, c, t) | PbD(x, c, dt) + PbD(x, dc, t) ; wrt x: -    | t <- PbD(x, c, ct) (*) ; x, c: -      |
- * | Value(y, r)                 | -  (would need a dot product op)            | y <- s Gradient(y, r) ; r <- 0        |
+ * | Value(y, r)                 | -  (would need a dot product)               | y <- s Gradient(y, r) ; r <- 0        |
  * | Gradient(y, r)              | GD<1,0>(dy) + GD<0,1>(dr)                   | y <- GD<1,0>(ct), r <- GD<0,1>(ct) (*)|
  * | GradientDerivative<a,b>(t)  | GD<a,b>(dt) ; wrt y, r: -  (third order)    | t <- GD<a,b>(ct) (*) ; y, r: -        |
  * | MetricProduct(y, t)         | MP(y, dt) ; wrt y: -                        | t <- MP(y, ct) (symmetric) ; y: -     |

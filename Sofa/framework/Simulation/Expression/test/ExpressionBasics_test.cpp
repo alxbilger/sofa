@@ -185,6 +185,52 @@ protected:
     }
 };
 
+/// The position of the first task with this action, calling this component (any task if the name is empty).
+int positionOfTask(const expr::Plan& plan, expr::Task::Action action, const std::string& componentName = "")
+{
+    for (std::size_t position = 0; position < plan.tasks.size(); ++position)
+    {
+        const expr::Task& task = plan.tasks[position];
+        if (task.action != action)
+        {
+            continue;
+        }
+
+        const core::objectmodel::Base* component = nullptr;
+        if (task.node && task.node->mapping)
+        {
+            component = task.node->mapping;
+        }
+        else if (task.node && task.node->scalarFunction)
+        {
+            component = task.node->scalarFunction;
+        }
+        else if (task.node && task.node->metric)
+        {
+            component = task.node->metric;
+        }
+
+        if (componentName.empty() || (component && component->getName() == componentName))
+        {
+            return static_cast<int>(position);
+        }
+    }
+    return -1;
+}
+
+/// Does the task wait for the other one, directly or through other tasks?
+bool waitsFor(const expr::Plan& plan, int task, int other)
+{
+    for (const int dependency : plan.dependencies[task])
+    {
+        if (dependency == other || waitsFor(plan, dependency, other))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 /*************************************************************************************
  * Expressions are symbolic: building them evaluates nothing
  *************************************************************************************/
@@ -198,10 +244,10 @@ TEST_F(ExpressionBasics, BuildingExpressionsEvaluatesNothing)
     const auto H = expr::grad(g, x);
 
     expr::Program program(ctx);
-    EXPECT_EQ(program.nbComponentCalls(), 0u); // no component was called yet
+    EXPECT_EQ(program.numberOfComponentCalls(), 0u); // no component was called yet
 
     program.evaluate(E);
-    EXPECT_GT(program.nbComponentCalls(), 0u); // now they were
+    EXPECT_GT(program.numberOfComponentCalls(), 0u); // now they were
 }
 
 TEST_F(ExpressionBasics, EachExpressionHasASpace)
@@ -359,12 +405,12 @@ TEST_F(ExpressionBasics, StatementsRunTogetherComputeEachValueOnce)
 
     expr::Program program(ctx);
     program.assign(f, -g);
-    const auto callsForOne = program.nbComponentCalls(); // addForce of psi and of the mass
+    const auto callsForOne = program.numberOfComponentCalls(); // addForce of psi and of the mass
 
     // g is used by both statements: in one run, it is computed once
-    const auto start = program.nbComponentCalls();
+    const auto start = program.numberOfComponentCalls();
     program.run({ expr::assign(f, -g), expr::evaluate(expr::squaredNorm(g)) });
-    EXPECT_EQ(program.nbComponentCalls() - start, callsForOne);
+    EXPECT_EQ(program.numberOfComponentCalls() - start, callsForOne);
 
     const SReal g0 = a * (x0[0] - p), g1 = a * (x0[1] - p);
     EXPECT_NEAR(program.value(expr::squaredNorm(g)), g0 * g0 + g1 * g1, 1e-12);
@@ -421,16 +467,16 @@ TEST_F(ExpressionBasics, ApplyingAnOperatorAgainReusesItsLinearization)
 
     expr::Program program(ctx);
     program.apply(H, core::vec_id::write_access::dx, core::vec_id::write_access::force);
-    const auto first = program.nbComponentCalls();
+    const auto first = program.numberOfComponentCalls();
     program.apply(H, core::vec_id::write_access::dx, core::vec_id::write_access::force);
-    const auto second = program.nbComponentCalls() - first;
+    const auto second = program.numberOfComponentCalls() - first;
     EXPECT_LT(second, first); // addForce (the linearization) is not called again
 
     // ... until the point changes
     program.assign(x, expr::retract(x, v));
-    const auto start = program.nbComponentCalls();
+    const auto start = program.numberOfComponentCalls();
     program.apply(H, core::vec_id::write_access::dx, core::vec_id::write_access::force);
-    EXPECT_GT(program.nbComponentCalls() - start, second);
+    EXPECT_GT(program.numberOfComponentCalls() - start, second);
 }
 
 TEST_F(ExpressionBasics, ALinearizationCanBeDoneWithOtherStatements)
@@ -444,9 +490,9 @@ TEST_F(ExpressionBasics, ALinearizationCanBeDoneWithOtherStatements)
     // the forces are computed for f, and they linearize the components for H at the same time
     expr::Program program(ctx);
     program.run({ expr::assign(f, -g), expr::linearize(H) });
-    const auto calls = program.nbComponentCalls();
+    const auto calls = program.numberOfComponentCalls();
     program.linearize(H); // already done
-    EXPECT_EQ(program.nbComponentCalls(), calls);
+    EXPECT_EQ(program.numberOfComponentCalls(), calls);
 }
 
 /*************************************************************************************
@@ -600,7 +646,7 @@ TEST_F(ExpressionBasics, TwoWaysToPrintAnExpression)
         "    4. psi.addForce(f: f, x: x, v: zero_x)\n"
         "  where\n"
         "    zero_x = 0\n"
-        "  4 instructions, 2 component calls, 1 temporary vector (x: 1)\n");
+        "  4 tasks, 2 component calls, 1 temporary vector (x: 1)\n");
 }
 
 TEST_F(ExpressionBasics, TasksAddingIntoTheSameVector)
@@ -609,17 +655,18 @@ TEST_F(ExpressionBasics, TasksAddingIntoTheSameVector)
     const auto x = ctx.point();
     const auto f = ctx.cotangent("f");
     const auto g = expr::grad(ctx.potential(x), x);
+
     expr::Program program(ctx);
-    EXPECT_EQ(expr::tasksToString(program.plan({ expr::assign(f, -g) })),
-        "f <- -(grad mass(x) + grad psi(x))\n"
-        "    1. resetVec(zero_x)\n"
-        "    2. resetVec(f)\n"
-        "    3. mass.addForce(f: f, x: x, v: zero_x)   after 1, 2\n"
-        "    4. psi.addForce(f: f, x: x, v: zero_x)    after 3\n"
-        "  4 tasks in 3 stages:\n"
-        "    stage 1: 1, 2\n"
-        "    stage 2: 3\n"
-        "    stage 3: 4\n");
+    const auto& plan = program.plan({ expr::assign(f, -g) });
+
+    // both forces are added into f: the second addition waits for the first one, so that the
+    // sum is computed in the same order as on one thread
+    const int massForce = positionOfTask(plan, expr::Task::Action::AddForce, "mass");
+    const int springForce = positionOfTask(plan, expr::Task::Action::AddForce, "psi");
+    ASSERT_GE(massForce, 0);
+    ASSERT_GE(springForce, 0);
+    EXPECT_EQ(plan.tasks[massForce].output, plan.tasks[springForce].output);
+    EXPECT_TRUE(waitsFor(plan, springForce, massForce));
 }
 
 TEST_F(ExpressionBasics, TasksOfVariablesSharingAVector)
@@ -629,17 +676,19 @@ TEST_F(ExpressionBasics, TasksOfVariablesSharingAVector)
     const auto v = ctx.tangent("v");  // bound to the same vector of the scene as velocity
     const auto v0 = ctx.newTangent("v0");
     const auto w = ctx.newTangent("w");
+
     expr::Program program(ctx);
-    EXPECT_EQ(expr::tasksToString(program.plan({ expr::assign(v0, velocity), expr::assign(v, 2 * w) })),
-        "v0 <- velocity\n"
-        "v <- 2*w\n"
-        "    1. vOp(v0 = velocity)\n"
-        "    2. vOp(v = 2*w)                          after 1\n"
-        "    3. propagate(v)   to the mapped states   after 2\n"
-        "  3 tasks in 3 stages:\n"
-        "    stage 1: 1\n"
-        "    stage 2: 2\n"
-        "    stage 3: 3\n");
+    const auto& plan = program.plan({ expr::assign(v0, velocity), expr::assign(v, 2 * w) });
+
+    // v0 <- velocity, then v <- 2 w: two copies, and v is pushed to the mapped states
+    ASSERT_EQ(plan.tasks.size(), 3u);
+    EXPECT_EQ(plan.tasks[0].action, expr::Task::Action::CombineVectors);
+    EXPECT_EQ(plan.tasks[1].action, expr::Task::Action::CombineVectors);
+    EXPECT_EQ(plan.tasks[2].action, expr::Task::Action::PropagateToMappedStates);
+
+    // v is the vector of velocity: writing it waits for the copy of velocity into v0
+    EXPECT_TRUE(waitsFor(plan, 1, 0));
+    EXPECT_TRUE(waitsFor(plan, 2, 1));
 }
 
 TEST_F(ExpressionBasics, FormulaOfABackwardEulerStep)
@@ -697,9 +746,9 @@ TEST_F(ExpressionBasics, LikeTermsAreCollected)
     const auto A = 100 * M + 0.1 * M + B + 0.01 * H + 0.1 * H;
     expr::Program program(ctx);
     program.apply(A, core::vec_id::write_access::dx, core::vec_id::write_access::force);
-    const auto calls = program.nbComponentCalls();
+    const auto calls = program.numberOfComponentCalls();
     program.apply(A, core::vec_id::write_access::dx, core::vec_id::write_access::force);
-    EXPECT_EQ(program.nbComponentCalls() - calls, 3u); // addMDx, and addDForce of mass and psi
+    EXPECT_EQ(program.numberOfComponentCalls() - calls, 3u); // addMDx, and addDForce of mass and psi
 }
 
 /*************************************************************************************

@@ -26,6 +26,7 @@ set(HEADER_FILES
     ${SOFASIMULATIONEXPRESSION_SRC}/impl/Plan.h
     ${SOFASIMULATIONEXPRESSION_SRC}/impl/Compiler.h
     ${SOFASIMULATIONEXPRESSION_SRC}/impl/Dependencies.h
+    ${SOFASIMULATIONEXPRESSION_SRC}/impl/VectorStore.h
 )
 
 set(SOURCE_FILES
@@ -43,6 +44,7 @@ set(SOURCE_FILES
     ${SOFASIMULATIONEXPRESSION_SRC}/impl/Plan.cpp
     ${SOFASIMULATIONEXPRESSION_SRC}/impl/Compiler.cpp
     ${SOFASIMULATIONEXPRESSION_SRC}/impl/Dependencies.cpp
+    ${SOFASIMULATIONEXPRESSION_SRC}/impl/VectorStore.cpp
 )
 
 sofa_find_package(Sofa.Simulation.Core REQUIRED)

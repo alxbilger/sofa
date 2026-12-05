@@ -39,232 +39,328 @@ namespace sofa::simulation::expression
 namespace
 {
 
-/// The text of an instruction, e.g. "psi.addForce(f: g, x: x, v: v)".
-std::string textOf(const Plan& plan, const Instruction& i)
-{
-    const auto v = [&](int k) { return plan.vectors[k].name; };
-    const auto s = [&](int k) { return plan.scalarNames[k]; };
-    const auto num = FormulaWriter::number;
-    const auto times = [&](SReal f) { return f == 1 ? std::string() : num(f) + "*"; };
-    std::string component;
-    if (i.node)
-    {
-        if (i.node->mapping) component = FormulaWriter::componentName(i.node->mapping);
-        else if (i.node->scalarFunction) component = FormulaWriter::componentName(i.node->scalarFunction);
-        else if (i.node->metric) component = FormulaWriter::componentName(i.node->metric);
-    }
+using Action = Task::Action;
 
-    switch (i.kind)
+std::string componentNameOf(const Task& task)
+{
+    if (!task.node)
     {
-        case Instruction::Kind::Clear:
-            return "resetVec(" + v(i.out) + ")";
-        case Instruction::Kind::VOp:
+        return {};
+    }
+    if (task.node->mapping)
+    {
+        return FormulaWriter::componentName(task.node->mapping);
+    }
+    if (task.node->scalarFunction)
+    {
+        return FormulaWriter::componentName(task.node->scalarFunction);
+    }
+    if (task.node->metric)
+    {
+        return FormulaWriter::componentName(task.node->metric);
+    }
+    return {};
+}
+
+/// "factor*" for a factor different from 1
+std::string timesFactor(SReal factor)
+{
+    return factor == 1 ? std::string() : FormulaWriter::number(factor) + "*";
+}
+
+/// The text of a task, e.g. "psi.addForce(f: g, x: x, v: v)".
+std::string textOf(const Plan& plan, const Task& task)
+{
+    const auto vectorName = [&](int vector) { return vector >= 0 ? plan.vectors[vector].name : std::string("0"); };
+    const auto scalarName = [&](int scalar) { return plan.scalarNames[scalar]; };
+    const auto input = [&](std::size_t position) { return vectorName(task.inputs[position]); };
+    const std::string output = task.computesAScalar() ? scalarName(task.output) : vectorName(task.output);
+    const std::string component = componentNameOf(task);
+
+    switch (task.action)
+    {
+        case Action::SetToZero:
+            return "resetVec(" + output + ")";
+
+        case Action::CombineVectors:
         {
-            std::string rhs = i.a >= 0 ? v(i.a) : "";
-            if (i.b >= 0 && rhs.empty()) rhs = (i.factor == -1 ? "-" : times(i.factor)) + v(i.b);
-            else if (i.b >= 0) rhs += (i.factor < 0 ? " - " : " + ") + times(std::abs(i.factor)) + v(i.b);
-            return "vOp(" + v(i.out) + " = " + (rhs.empty() ? "0" : rhs) + ")";
+            // output = first + factor * second, each one being optional
+            const int first = task.inputs[0];
+            const int second = task.inputs.size() > 1 ? task.inputs[1] : -1;
+
+            std::string sum = first >= 0 ? vectorName(first) : "";
+            if (second >= 0 && sum.empty())
+            {
+                sum = (task.factor == -1 ? "-" : timesFactor(task.factor)) + vectorName(second);
+            }
+            else if (second >= 0)
+            {
+                sum += (task.factor < 0 ? " - " : " + ") + timesFactor(std::abs(task.factor)) + vectorName(second);
+            }
+            return "vOp(" + output + " = " + (sum.empty() ? "0" : sum) + ")";
         }
-        case Instruction::Kind::Project:
-            return "projectResponse(" + v(i.out) + ")";
-        case Instruction::Kind::Written:
-            return v(i.out) + " is written";
-        case Instruction::Kind::Propagate:
-            return "propagate(" + v(i.out) + ")   to the mapped states";
-        case Instruction::Kind::Apply:
-            return component + ".apply(out: " + v(i.out) + ", in: " + v(i.a) + ")";
-        case Instruction::Kind::ApplyJ:
-            return component + ".applyJ(out: " + v(i.out) + ", in: " + v(i.a) + ")";
-        case Instruction::Kind::ApplyJT:
-            return component + ".applyJT(out: " + v(i.out) + ", in: " + v(i.a) + ")";
-        case Instruction::Kind::UpdateK:
-            return component + ".updateK(childForce: " + v(i.a) + ")";
-        case Instruction::Kind::ApplyDJT:
-            return component + ".applyDJT(out: " + v(i.out) + ", childForce: " + v(i.a) + ", dx: " + v(i.b)
-                   + ", kFactor: " + num(i.factor) + ")";
-        case Instruction::Kind::AddForce:
-            return component + ".addForce(f: " + v(i.out) + ", x: " + v(i.a) + ", v: " + v(i.b) + ")";
-        case Instruction::Kind::AddDForce:
-            return component + ".addDForce(df: " + v(i.out) + ", dx: " + v(i.c) + ", x: " + v(i.a) + ", v: " + v(i.b)
-                   + ", kFactor: " + num(i.factor) + ", bFactor: " + num(i.factor2) + ")";
-        case Instruction::Kind::AddMDx:
-            return component + ".addMDx(f: " + v(i.out) + ", dx: " + v(i.b) + ", factor: " + num(i.factor) + ")";
-        case Instruction::Kind::Energy:
-            return s(i.out) + " = " + component + ".getPotentialEnergy(x: " + v(i.a) + ")";
-        case Instruction::Kind::SquaredNorm:
-            return s(i.out) + " = vDot(" + v(i.a) + ", " + v(i.a) + ")";
-        case Instruction::Kind::Dot:
-            return s(i.out) + " = vDot(" + v(i.a) + ", " + v(i.b) + ")";
-        case Instruction::Kind::SetScalar:
-            return s(i.out) + " = " + num(i.factor);
-        case Instruction::Kind::AddScalar:
-            return s(i.out) + " += " + times(i.factor) + s(i.a);
+
+        case Action::ProjectResponse:
+            return "projectResponse(" + output + ")";
+
+        case Action::PropagateToMappedStates:
+            return "propagate(" + output + ")   to the mapped states";
+
+        case Action::Apply:
+            return component + ".apply(out: " + output + ", in: " + input(0) + ")";
+
+        case Action::ApplyJ:
+            return component + ".applyJ(out: " + output + ", in: " + input(0) + ")";
+
+        case Action::ApplyJT:
+            return component + ".applyJT(out: " + output + ", in: " + input(0) + ")";
+
+        case Action::UpdateK:
+            return component + ".updateK(childForce: " + input(0) + ")";
+
+        case Action::ApplyDJT:
+            return component + ".applyDJT(out: " + output + ", childForce: " + input(0) + ", dx: " + input(1)
+                   + ", kFactor: " + FormulaWriter::number(task.factor) + ")";
+
+        case Action::AddForce:
+            return component + ".addForce(f: " + output + ", x: " + input(0) + ", v: " + input(1) + ")";
+
+        case Action::AddDForce:
+            return component + ".addDForce(df: " + output + ", dx: " + input(2) + ", x: " + input(0) + ", v: " + input(1)
+                   + ", kFactor: " + FormulaWriter::number(task.factor)
+                   + ", bFactor: " + FormulaWriter::number(task.secondFactor) + ")";
+
+        case Action::AddMDx:
+            return component + ".addMDx(f: " + output + ", dx: " + input(0) + ", factor: " + FormulaWriter::number(task.factor) + ")";
+
+        case Action::GetPotentialEnergy:
+            return output + " = " + component + ".getPotentialEnergy(x: " + input(0) + ")";
+
+        case Action::SquaredNorm:
+            return output + " = vDot(" + input(0) + ", " + input(0) + ")";
+
+        case Action::Dot:
+            return output + " = vDot(" + input(0) + ", " + input(1) + ")";
+
+        case Action::SetScalar:
+            return output + " = " + FormulaWriter::number(task.factor);
+
+        case Action::AddScalar:
+            return output + " += " + timesFactor(task.factor) + scalarName(task.inputs[0]);
     }
     return "?";
 }
 
-}  // namespace
-
-std::string toString(const Plan& plan)
+std::string countOf(std::size_t number, const std::string& what)
 {
-    std::ostringstream oss;
-    for (const auto& d : plan.descriptions) oss << d;
-
-    // the instructions (the bookkeeping of the variables is not printed)
-    std::size_t number = 0, calls = 0;
-    sofa::type::vector<int> used;
-    for (const auto& i : plan.instructions)
-    {
-        if (i.kind == Instruction::Kind::Written) continue;
-        oss << std::setw(5) << ++number << ". " << textOf(plan, i) << "\n";
-        if (i.isComponentCall()) ++calls;
-        for (const int v : i.vectors())
-        {
-            if (std::find(used.begin(), used.end(), v) == used.end()) used.push_back(v);
-        }
-    }
-
-    // the vectors which are not variables
-    for (std::size_t k = 0; k < used.size(); ++k)
-    {
-        const auto& vector = plan.vectors[used[k]];
-        if (vector.kind == Vector::Kind::Join)
-        {
-            for (const int piece : vector.pieces)
-                if (std::find(used.begin(), used.end(), piece) == used.end()) used.push_back(piece);
-        }
-    }
-    std::erase_if(used, [&](int v) { return plan.vectors[v].kind == Vector::Kind::Variable; });
-    std::size_t width = 0;
-    for (const int v : used) width = std::max(width, plan.vectors[v].name.size());
-    if (!used.empty()) oss << "  where\n";
-    for (const int v : used)
-    {
-        const auto& vector = plan.vectors[v];
-        oss << "    " << vector.name << std::string(width - vector.name.size(), ' ') << " = " << vector.definition
-            << (vector.kind == Vector::Kind::Imported ? "   (kept by the linearization)" : "") << "\n";
-    }
-
-    // the vectors allocated for this plan, per state
-    std::map<std::string, int> perState;
-    for (const auto& vector : plan.vectors)
-    {
-        for (std::size_t k = 0; k < vector.states.size(); ++k)
-        {
-            int& count = perState[vector.states[k]->getName()];
-            if (vector.kind == Vector::Kind::Kept) ++count;
-            if (vector.kind == Vector::Kind::Temporary) count = std::max(count, vector.slots[k] + 1);
-        }
-    }
-    int nbVectors = 0;
-    std::string details;
-    for (const auto& [state, count] : perState)
-    {
-        if (count == 0) continue;
-        nbVectors += count;
-        details += (details.empty() ? "" : ", ") + state + ": " + std::to_string(count);
-    }
-    const auto count = [](std::size_t n, const std::string& what) { return std::to_string(n) + " " + what + (n == 1 ? "" : "s"); };
-    oss << "  " << count(number, "instruction") << ", " << count(calls, "component call") << ", "
-        << count(static_cast<std::size_t>(nbVectors), "temporary vector")
-        << (details.empty() ? "" : " (" + details + ")") << "\n";
-    return oss.str();
-}
-
-namespace
-{
-
-/// The number of each task, as printed (from 1; 0 for the instructions which are not tasks).
-sofa::type::vector<int> taskNumbers(const Plan& plan)
-{
-    sofa::type::vector<int> numbers;
-    int number = 0;
-    for (const auto& i : plan.instructions) numbers.push_back(i.isTask() ? ++number : 0);
-    return numbers;
-}
-
-/// The stage of each task: 1 + the latest stage of the tasks it waits for.
-sofa::type::vector<int> stagesOf(const Plan& plan)
-{
-    sofa::type::vector<int> stages(plan.instructions.size(), 0);
-    for (std::size_t i = 0; i < plan.instructions.size(); ++i)
-    {
-        if (!plan.instructions[i].isTask()) continue;
-        stages[i] = 1;
-        for (const int p : plan.dependencies[i]) stages[i] = std::max(stages[i], stages[p] + 1);
-    }
-    return stages;
+    return std::to_string(number) + " " + what + (number == 1 ? "" : "s");
 }
 
 std::string listOf(const sofa::type::vector<int>& numbers)
 {
     std::string result;
-    for (const int n : numbers) result += (result.empty() ? "" : ", ") + std::to_string(n);
+    for (const int number : numbers)
+    {
+        result += (result.empty() ? "" : ", ") + std::to_string(number);
+    }
     return result;
+}
+
+/// The stage of each task: 1 + the latest stage of the tasks it waits for.
+sofa::type::vector<int> stagesOf(const Plan& plan)
+{
+    sofa::type::vector<int> stages(plan.tasks.size(), 1);
+    for (std::size_t task = 0; task < plan.tasks.size(); ++task)
+    {
+        for (const int dependency : plan.dependencies[task])
+        {
+            stages[task] = std::max(stages[task], stages[dependency] + 1);
+        }
+    }
+    return stages;
 }
 
 }  // namespace
 
+
+std::string toString(const Plan& plan)
+{
+    std::ostringstream text;
+    for (const auto& description : plan.descriptions)
+    {
+        text << description;
+    }
+
+    // the tasks, and the vectors they use
+    std::size_t numberOfComponentCalls = 0;
+    sofa::type::vector<int> usedVectors;
+    for (std::size_t task = 0; task < plan.tasks.size(); ++task)
+    {
+        text << std::setw(5) << task + 1 << ". " << textOf(plan, plan.tasks[task]) << "\n";
+
+        if (plan.tasks[task].callsAComponent())
+        {
+            ++numberOfComponentCalls;
+        }
+        for (const int vector : plan.tasks[task].vectorsUsed())
+        {
+            if (std::find(usedVectors.begin(), usedVectors.end(), vector) == usedVectors.end())
+            {
+                usedVectors.push_back(vector);
+            }
+        }
+    }
+
+    // the definitions of the vectors which are not variables (with the pieces of the joins)
+    for (std::size_t index = 0; index < usedVectors.size(); ++index)
+    {
+        for (const int piece : plan.vectors[usedVectors[index]].pieces)
+        {
+            if (std::find(usedVectors.begin(), usedVectors.end(), piece) == usedVectors.end())
+            {
+                usedVectors.push_back(piece);
+            }
+        }
+    }
+    std::erase_if(usedVectors, [&](int vector) { return plan.vectors[vector].storage == Vector::Storage::Variable; });
+
+    std::size_t nameWidth = 0;
+    for (const int vector : usedVectors)
+    {
+        nameWidth = std::max(nameWidth, plan.vectors[vector].name.size());
+    }
+
+    if (!usedVectors.empty())
+    {
+        text << "  where\n";
+    }
+    for (const int index : usedVectors)
+    {
+        const Vector& vector = plan.vectors[index];
+        const bool isImported = vector.storage == Vector::Storage::Imported;
+        text << "    " << vector.name << std::string(nameWidth - vector.name.size(), ' ') << " = " << vector.definition
+             << (isImported ? "   (kept by the linearization)" : "") << "\n";
+    }
+
+    // the vectors allocated for this plan, on each state
+    std::map<std::string, int> vectorsOnState;
+    for (const Vector& vector : plan.vectors)
+    {
+        for (std::size_t stateIndex = 0; stateIndex < vector.states.size(); ++stateIndex)
+        {
+            int& count = vectorsOnState[vector.states[stateIndex]->getName()];
+            if (vector.storage == Vector::Storage::Kept)
+            {
+                ++count;
+            }
+            if (vector.storage == Vector::Storage::Temporary)
+            {
+                count = std::max(count, vector.slots[stateIndex] + 1);
+            }
+        }
+    }
+
+    int numberOfVectors = 0;
+    std::string details;
+    for (const auto& [state, count] : vectorsOnState)
+    {
+        if (count > 0)
+        {
+            numberOfVectors += count;
+            details += (details.empty() ? "" : ", ") + state + ": " + std::to_string(count);
+        }
+    }
+
+    text << "  " << countOf(plan.tasks.size(), "task") << ", " << countOf(numberOfComponentCalls, "component call") << ", "
+         << countOf(static_cast<std::size_t>(numberOfVectors), "temporary vector")
+         << (details.empty() ? "" : " (" + details + ")") << "\n";
+    return text.str();
+}
+
 std::string tasksToString(const Plan& plan)
 {
-    const auto numbers = taskNumbers(plan);
-    const auto stages = stagesOf(plan);
-
-    std::ostringstream oss;
-    for (const auto& d : plan.descriptions) oss << d;
+    std::ostringstream text;
+    for (const auto& description : plan.descriptions)
+    {
+        text << description;
+    }
 
     // the tasks, and the tasks they wait for
-    std::size_t width = 0;
-    for (const auto& i : plan.instructions)
-        if (i.isTask()) width = std::max(width, textOf(plan, i).size());
-    for (std::size_t k = 0; k < plan.instructions.size(); ++k)
+    std::size_t textWidth = 0;
+    for (const Task& task : plan.tasks)
     {
-        if (!numbers[k]) continue;
-        const auto text = textOf(plan, plan.instructions[k]);
-        sofa::type::vector<int> after;
-        for (const int p : plan.dependencies[k]) after.push_back(numbers[p]);
-        std::sort(after.begin(), after.end());
-        oss << std::setw(5) << numbers[k] << ". " << text;
-        if (!after.empty()) oss << std::string(width - text.size(), ' ') << "   after " << listOf(after);
-        oss << "\n";
+        textWidth = std::max(textWidth, textOf(plan, task).size());
     }
 
-    // the stages
-    const int nbStages = stages.empty() ? 0 : *std::max_element(stages.begin(), stages.end());
-    const int nbTasks = numbers.empty() ? 0 : *std::max_element(numbers.begin(), numbers.end());
-    oss << "  " << nbTasks << (nbTasks == 1 ? " task" : " tasks") << " in " << nbStages
-        << (nbStages == 1 ? " stage" : " stages") << ":\n";
-    for (int stage = 1; stage <= nbStages; ++stage)
+    for (std::size_t task = 0; task < plan.tasks.size(); ++task)
     {
-        sofa::type::vector<int> tasks;
-        for (std::size_t k = 0; k < plan.instructions.size(); ++k)
-            if (stages[k] == stage) tasks.push_back(numbers[k]);
-        oss << "    stage " << stage << ": " << listOf(tasks) << "\n";
+        const std::string taskText = textOf(plan, plan.tasks[task]);
+        text << std::setw(5) << task + 1 << ". " << taskText;
+
+        sofa::type::vector<int> waitsFor;
+        for (const int dependency : plan.dependencies[task])
+        {
+            waitsFor.push_back(dependency + 1);
+        }
+        std::sort(waitsFor.begin(), waitsFor.end());
+
+        if (!waitsFor.empty())
+        {
+            text << std::string(textWidth - taskText.size(), ' ') << "   after " << listOf(waitsFor);
+        }
+        text << "\n";
     }
-    return oss.str();
+
+    // the stages: the tasks of a stage only wait for tasks of the previous stages
+    const auto stages = stagesOf(plan);
+    const int numberOfStages = stages.empty() ? 0 : *std::max_element(stages.begin(), stages.end());
+
+    text << "  " << countOf(plan.tasks.size(), "task") << " in " << countOf(static_cast<std::size_t>(numberOfStages), "stage") << ":\n";
+    for (int stage = 1; stage <= numberOfStages; ++stage)
+    {
+        sofa::type::vector<int> tasksOfTheStage;
+        for (std::size_t task = 0; task < plan.tasks.size(); ++task)
+        {
+            if (stages[task] == stage)
+            {
+                tasksOfTheStage.push_back(static_cast<int>(task) + 1);
+            }
+        }
+        text << "    stage " << stage << ": " << listOf(tasksOfTheStage) << "\n";
+    }
+    return text.str();
 }
 
 std::string toDot(const Plan& plan)
 {
-    const auto numbers = taskNumbers(plan);
-    const auto escaped = [](std::string text)
+    const auto escaped = [](std::string label)
     {
-        for (std::size_t p = text.find('"'); p != std::string::npos; p = text.find('"', p + 2)) text.insert(p, "\\");
-        return text;
+        for (std::size_t quote = label.find('"'); quote != std::string::npos; quote = label.find('"', quote + 2))
+        {
+            label.insert(quote, "\\");
+        }
+        return label;
     };
 
-    std::ostringstream oss;
-    oss << "digraph plan {\n  node [shape=box, fontname=\"monospace\"];\n";
-    for (std::size_t k = 0; k < plan.instructions.size(); ++k)
+    std::ostringstream text;
+    text << "digraph plan {\n  node [shape=box, fontname=\"monospace\"];\n";
+
+    for (std::size_t task = 0; task < plan.tasks.size(); ++task)
     {
-        if (!numbers[k]) continue;
-        oss << "  t" << numbers[k] << " [label=\"" << numbers[k] << ". " << escaped(textOf(plan, plan.instructions[k]))
-            << "\"" << (plan.instructions[k].isComponentCall() ? ", style=bold" : "") << "];\n";
+        text << "  t" << task + 1 << " [label=\"" << task + 1 << ". " << escaped(textOf(plan, plan.tasks[task])) << "\""
+             << (plan.tasks[task].callsAComponent() ? ", style=bold" : "") << "];\n";
     }
-    for (std::size_t k = 0; k < plan.instructions.size(); ++k)
-        for (const int p : plan.dependencies[k]) oss << "  t" << numbers[p] << " -> t" << numbers[k] << ";\n";
-    oss << "}\n";
-    return oss.str();
+
+    for (std::size_t task = 0; task < plan.tasks.size(); ++task)
+    {
+        for (const int dependency : plan.dependencies[task])
+        {
+            text << "  t" << dependency + 1 << " -> t" << task + 1 << ";\n";
+        }
+    }
+
+    text << "}\n";
+    return text.str();
 }
 
 }  // namespace sofa::simulation::expression

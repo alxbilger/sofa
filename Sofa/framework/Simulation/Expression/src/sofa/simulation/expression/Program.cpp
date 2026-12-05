@@ -36,62 +36,25 @@
 namespace sofa::simulation::expression
 {
 
-using Kind = Instruction::Kind;
+using Action = Task::Action;
 
 Program::Program(const Context& context)
     : m_context(context)
-    , m_mparams(*core::ExecParams::defaultInstance())
+    , m_mechanicalParams(*core::ExecParams::defaultInstance())
+    , m_vectors(context, m_mechanicalParams)
 {
 }
 
-Program::~Program()
-{
-    for (const auto& [state, id] : m_allocated)
-    {
-        if (id.getType() == core::V_COORD) state->vFree(&m_mparams, core::VecCoordId(id));
-        else state->vFree(&m_mparams, core::VecDerivId(id));
-    }
-}
+Program::~Program() = default;
+
 
 /*****************************************************************************************
  * Statements
  *****************************************************************************************/
 
-Program::Compiled& Program::compiled(const Statements& statements)
-{
-    sofa::type::vector<std::tuple<int, const Node*, const Node*>> key;
-    for (const auto& s : statements) key.push_back({ static_cast<int>(s.kind), s.target.get(), s.value.get() });
-
-    auto& c = m_plans[key];
-    if (!c)
-    {
-        c = std::make_unique<Compiled>();
-        c->plan = compile(statements, compileOptions());
-    }
-    return *c;
-}
-
-CompileOptions Program::compileOptions() const
-{
-    CompileOptions options;
-    options.isSceneVariable = [this](const Node* v) { const auto b = bindingOf(*v); return b && b->scene; };
-    options.sceneVectorOf = [this](const Node* v, const core::behavior::BaseMechanicalState* state)
-    {
-        const auto b = bindingOf(*v);
-        if (!b || !b->scene) return core::VecId::null();
-        return v->space == Space::Point ? core::VecId(b->point.getId(state)) : core::VecId(b->deriv.getId(state));
-    };
-    return options;
-}
-
-const Plan& Program::plan(const Statements& statements)
-{
-    return compiled(statements).plan;
-}
-
 void Program::run(const Statements& statements)
 {
-    run(compiled(statements));
+    run(planWithVectors(statements));
 }
 
 void Program::assign(const Field& variable, const Field& value)
@@ -99,373 +62,580 @@ void Program::assign(const Field& variable, const Field& value)
     run({ expression::assign(variable, value) });
 }
 
-SReal Program::evaluate(const Scalar& s)
+SReal Program::evaluate(const Scalar& scalar)
 {
-    run({ expression::evaluate(s) });
-    return value(s);
+    run({ expression::evaluate(scalar) });
+    return value(scalar);
 }
 
-SReal Program::squaredNorm(const Field& u)
+SReal Program::squaredNorm(const Field& field)
 {
-    return evaluate(expression::squaredNorm(u));
+    return evaluate(expression::squaredNorm(field));
 }
 
-SReal Program::value(const Scalar& s) const
+SReal Program::value(const Scalar& scalar) const
 {
-    if (s.node()->op == Op::Constant) return s.node()->factor;
-    const auto it = m_values.find(s.node().get());
-    if (it == m_values.end()) throw std::logic_error("expression: this scalar was not evaluated");
-    return it->second;
+    if (scalar.node()->operation == Operation::Constant)
+    {
+        return scalar.node()->factor;
+    }
+
+    const auto evaluated = m_evaluatedScalars.find(scalar.node().get());
+    if (evaluated == m_evaluatedScalars.end())
+    {
+        throw std::logic_error("expression: this scalar was not evaluated");
+    }
+    return evaluated->second;
 }
+
+const Plan& Program::plan(const Statements& statements)
+{
+    return planWithVectors(statements).plan;
+}
+
+/// The plan of the statements, compiled the first time.
+Program::PlanWithVectors& Program::planWithVectors(const Statements& statements)
+{
+    sofa::type::vector<std::tuple<int, const Node*, const Node*>> key;
+    for (const auto& statement : statements)
+    {
+        key.push_back({ static_cast<int>(statement.kind), statement.target.get(), statement.value.get() });
+    }
+
+    auto& compiled = m_plans[key];
+    if (!compiled)
+    {
+        compiled = std::make_unique<PlanWithVectors>();
+        compiled->plan = compile(statements, compileOptions());
+    }
+    return *compiled;
+}
+
+/// What the compiler needs to know about the vectors of the variables.
+CompileOptions Program::compileOptions() const
+{
+    CompileOptions options;
+
+    options.isSceneVariable = [this](const Node* variable)
+    {
+        const auto binding = m_vectors.bindingOf(*variable);
+        return binding && binding->isInTheScene;
+    };
+
+    options.sceneVectorOf = [this](const Node* variable, const core::behavior::BaseMechanicalState* state)
+    {
+        const auto binding = m_vectors.bindingOf(*variable);
+        if (!binding || !binding->isInTheScene)
+        {
+            return core::VecId::null();
+        }
+        if (variable->space == Space::Point)
+        {
+            return core::VecId(binding->positions.getId(state));
+        }
+        return core::VecId(binding->derivatives.getId(state));
+    };
+
+    return options;
+}
+
 
 /*****************************************************************************************
  * Operators
  *****************************************************************************************/
 
-Program::Application& Program::application(const LinOp& op)
+void Program::linearize(const LinearOperator& linearOperator)
 {
-    auto& a = m_applications[{ op.seed().get(), op.output().get() }];
-    if (!a.compiled)
+    if (linearOperator.isZero() || holdsTheLinearizationFor(application(linearOperator).planWithVectors->plan))
     {
-        // seed and output are bound to the vectors given to apply()
-        a.out = m_context.graph()->freshVariable(op.output()->space, op.output()->states, "out");
-        m_bindings[op.seed().get()] = {};
-        m_bindings[a.out.get()] = {};
-
-        CompileOptions options = compileOptions();
-        options.appliedSeed = op.seed().get();
-        a.compiled = std::make_unique<Compiled>();
-        a.compiled->plan = compile({ { Statement::Kind::Assign, a.out, op.output() } }, options);
+        return;
     }
-    return a;
-}
 
-void Program::linearize(const LinOp& op)
-{
-    if (op.isZero() || isReady(application(op).compiled->plan)) return;
-    run({ expression::linearize(op) });
-    if (!isReady(application(op).compiled->plan))
+    run({ expression::linearize(linearOperator) });
+
+    if (!holdsTheLinearizationFor(application(linearOperator).planWithVectors->plan))
     {
         throw std::logic_error("expression: the linearization of the operator does not prepare its application");
     }
 }
 
-void Program::apply(const LinOp& op, core::MultiVecDerivId in, core::MultiVecDerivId out)
+void Program::apply(const LinearOperator& linearOperator, core::MultiVecDerivId input, core::MultiVecDerivId output)
 {
-    if (op.isZero())
+    if (linearOperator.isZero())
     {
-        for (auto* state : m_context.rootStates()) state->resetVec(&m_mparams, out.getId(state));
+        for (auto* state : m_context.rootStates())
+        {
+            state->resetVec(&m_mechanicalParams, output.getId(state));
+        }
         return;
     }
-    linearize(op);
-    auto& a = application(op);
-    m_bindings[op.seed().get()].deriv = in;
-    m_bindings[a.out.get()].deriv = out;
-    run(*a.compiled);
+
+    linearize(linearOperator);
+
+    Application& applied = application(linearOperator);
+    m_vectors.bind(*linearOperator.seed(), input);
+    m_vectors.bind(*applied.output, output);
+    run(*applied.planWithVectors);
 }
 
-bool Program::isReady(const Plan& plan)
+/// The plan output <- operator(seed), the seed and the output being bound to the vectors given to apply().
+Program::Application& Program::application(const LinearOperator& linearOperator)
 {
-    for (const auto& l : plan.requirements)
+    Application& applied = m_applications[{ linearOperator.seed().get(), linearOperator.output().get() }];
+
+    if (!applied.planWithVectors)
     {
-        const auto it = m_held.find({ l.component, l.what });
-        if (it == m_held.end() || it->second.node != l.node || !isUpToDate(l.node, it->second.tick)) return false;
+        const Node& result = *linearOperator.output();
+        applied.output = m_context.graph()->freshVariable(result.space, result.states, "out");
+        m_vectors.bind(*linearOperator.seed(), {});
+        m_vectors.bind(*applied.output, {});
+
+        CompileOptions options = compileOptions();
+        options.appliedSeed = linearOperator.seed().get();
+
+        applied.planWithVectors = std::make_unique<PlanWithVectors>();
+        applied.planWithVectors->plan = compile({ { Statement::Kind::Assign, applied.output, linearOperator.output() } }, options);
     }
-    for (const auto& v : plan.vectors)
+    return applied;
+}
+
+/// Do the components and the kept vectors hold what the application of an operator reads, computed
+/// with the current versions of the variables?
+bool Program::holdsTheLinearizationFor(const Plan& application) const
+{
+    for (const ComponentState& required : application.requiredComponentStates)
     {
-        if (v.kind != Vector::Kind::Imported) continue;
-        const auto it = m_exported.find(v.node);
-        if (it == m_exported.end() || !isUpToDate(v.node, it->second.tick)) return false;
+        const auto recorded = m_componentStates.find({ required.component, required.isGeometricStiffness });
+        if (recorded == m_componentStates.end()
+            || recorded->second.preparedFor != required.preparedFor
+            || recorded->second.versions != versionsOf(required.variables))
+        {
+            return false;
+        }
     }
+
+    for (const KeptValue& imported : application.importedValues)
+    {
+        const auto recorded = m_keptValues.find(imported.node);
+        if (recorded == m_keptValues.end() || recorded->second.versions != versionsOf(imported.variables))
+        {
+            return false;
+        }
+    }
+
     return true;
 }
 
-bool Program::isUpToDate(const Node* n, std::size_t tick)
+
+/*****************************************************************************************
+ * Versions of the variables
+ *****************************************************************************************/
+
+void Program::newVersionOf(const Node& variable)
 {
-    auto [it, isNew] = m_variablesOf.insert({ n, {} });
-    if (isNew)
-    {
-        for (const Node* d : topologicalOrder({ NodePtr(NodePtr(), n) }, true)) // (non-owning pointer)
-            if (d->op == Op::Variable) it->second.push_back(d);
-    }
-    return std::all_of(it->second.begin(), it->second.end(), [&](const Node* v) { return m_writtenAt[v] <= tick; });
+    ++m_versionOf[&variable];
 }
+
+sofa::type::vector<std::size_t> Program::versionsOf(const sofa::type::vector<const Node*>& variables) const
+{
+    sofa::type::vector<std::size_t> versions;
+    for (const Node* variable : variables)
+    {
+        const auto version = m_versionOf.find(variable);
+        versions.push_back(version == m_versionOf.end() ? 0 : version->second);
+    }
+    return versions;
+}
+
+void Program::variableWasWritten(const Field& variable)
+{
+    const Node& node = *variable.node();
+    newVersionOf(node);
+
+    const auto binding = m_vectors.bindingOf(node);
+    if (!binding || !binding->isInTheScene)
+    {
+        return;
+    }
+
+    core::MechanicalParams mechanicalParams(m_mechanicalParams);
+    if (node.space == Space::Point)
+    {
+        common::DifferentialOperations::pushforwardCoord(m_context.mappingGraph(), mechanicalParams, binding->positions);
+    }
+    else if (node.space == Space::Tangent)
+    {
+        common::DifferentialOperations::pushforwardTangent(m_context.mappingGraph(), mechanicalParams, binding->derivatives);
+    }
+}
+
 
 /*****************************************************************************************
  * Vectors
  *****************************************************************************************/
 
-std::optional<Program::Binding> Program::bindingOf(const Node& variable) const
-{
-    if (const auto it = m_bindings.find(&variable); it != m_bindings.end()) return it->second;
-    if (const auto it = m_context.bindings().find(&variable); it != m_context.bindings().end())
-    {
-        return Binding { it->second.point, it->second.deriv, true };
-    }
-    return std::nullopt;
-}
-
-core::VecId Program::newVector(core::behavior::BaseMechanicalState* state, bool point)
-{
-    core::VecId result;
-    if (point)
-    {
-        core::VecCoordId id(core::VecCoordId::V_FIRST_DYNAMIC_INDEX);
-        state->vAvail(&m_mparams, id);
-        state->vAlloc(&m_mparams, id);
-        result = id;
-    }
-    else
-    {
-        core::VecDerivId id(core::VecDerivId::V_FIRST_DYNAMIC_INDEX);
-        state->vAvail(&m_mparams, id);
-        state->vAlloc(&m_mparams, id);
-        result = id;
-    }
-    m_allocated.push_back({ state, result });
-    return result;
-}
-
-std::pair<core::MultiVecCoordId, core::MultiVecDerivId> Program::ownedVector(const Node& variable)
-{
-    auto [it, isNew] = m_owned.insert({ &variable, {} });
-    if (isNew) // allocated at the first use, zero
-    {
-        for (auto* state : variable.states)
-        {
-            const auto id = newVector(state, variable.space == Space::Point);
-            state->resetVec(&m_mparams, id);
-            if (variable.space == Space::Point) it->second.first.setId(state, core::VecCoordId(id));
-            else it->second.second.setId(state, core::VecDerivId(id));
-        }
-    }
-    return it->second;
-}
-
 core::MultiVecDerivId Program::vectorOf(const Field& variable)
 {
-    const Node& v = *variable.node();
-    if (v.op != Op::Variable || v.space == Space::Point)
+    const Node& node = *variable.node();
+    if (node.operation != Operation::Variable || node.space == Space::Point)
     {
         throw std::invalid_argument("expression: vectorOf expects a tangent or cotangent variable");
     }
-    if (const auto binding = bindingOf(v)) return binding->deriv;
-    return ownedVector(v).second;
+    return m_vectors.vectorsOf(node).derivatives;
 }
 
-void Program::allocate(Compiled& c)
+/// The vectors of the Program used by each vector of the plan, at this run (the bindings of the
+/// variables can change between two runs).
+void Program::findTheVectors(PlanWithVectors& planWithVectors)
 {
-    for (std::size_t v = 0; v < c.plan.vectors.size(); ++v)
+    const Plan& plan = planWithVectors.plan;
+
+    // The kept vectors are allocated once, for this plan only
+    if (!planWithVectors.hasItsVectors)
     {
-        const auto& vector = c.plan.vectors[v];
-        for (std::size_t k = 0; k < vector.states.size(); ++k)
+        for (std::size_t index = 0; index < plan.vectors.size(); ++index)
         {
-            auto* state = vector.states[k];
-            if (vector.kind == Vector::Kind::Kept)
+            const Vector& vector = plan.vectors[index];
+            if (vector.storage == Vector::Storage::Kept)
             {
-                c.kept[static_cast<int>(v)].push_back(newVector(state, vector.point));
-            }
-            else if (vector.kind == Vector::Kind::Temporary && vector.slots[k] >= 0)
-            {
-                auto& pool = m_pool[{ state, vector.point }];
-                while (pool.size() <= static_cast<std::size_t>(vector.slots[k])) pool.push_back(newVector(state, vector.point));
+                for (auto* state : vector.states)
+                {
+                    planWithVectors.keptVectors[static_cast<int>(index)].push_back(m_vectors.newVector(state, vector.isPoint));
+                }
             }
         }
-    }
-    c.coords.resize(c.plan.vectors.size());
-    c.derivs.resize(c.plan.vectors.size());
-    c.scalars.resize(c.plan.nbScalars);
-    c.allocated = true;
-}
 
-void Program::resolve(Compiled& c)
-{
-    for (std::size_t v = 0; v < c.plan.vectors.size(); ++v)
+        planWithVectors.positionVectors.resize(plan.vectors.size());
+        planWithVectors.derivativeVectors.resize(plan.vectors.size());
+        planWithVectors.scalars.resize(plan.scalarNames.size());
+        planWithVectors.hasItsVectors = true;
+    }
+
+    for (std::size_t index = 0; index < plan.vectors.size(); ++index)
     {
-        const auto& vector = c.plan.vectors[v];
-        auto& coord = c.coords[v];
-        auto& deriv = c.derivs[v];
-        const auto set = [&](std::size_t k, core::VecId id)
+        const Vector& vector = plan.vectors[index];
+        auto& positions = planWithVectors.positionVectors[index];
+        auto& derivatives = planWithVectors.derivativeVectors[index];
+
+        const auto setOnState = [&](std::size_t stateIndex, core::VecId id)
         {
-            if (vector.point) coord.setId(vector.states[k], core::VecCoordId(id));
-            else deriv.setId(vector.states[k], core::VecDerivId(id));
+            if (vector.isPoint)
+            {
+                positions.setId(vector.states[stateIndex], core::VecCoordId(id));
+            }
+            else
+            {
+                derivatives.setId(vector.states[stateIndex], core::VecDerivId(id));
+            }
         };
 
-        switch (vector.kind)
+        switch (vector.storage)
         {
-            case Vector::Kind::Temporary:
-                for (std::size_t k = 0; k < vector.states.size(); ++k)
-                    if (vector.slots[k] >= 0) set(k, m_pool.at({ vector.states[k], vector.point })[vector.slots[k]]);
-                break;
-            case Vector::Kind::Kept:
-                for (std::size_t k = 0; k < vector.states.size(); ++k) set(k, c.kept.at(static_cast<int>(v))[k]);
-                break;
-            case Vector::Kind::Variable:
-                if (const auto binding = bindingOf(*vector.node))
-                {
-                    coord = binding->point;
-                    deriv = binding->deriv;
-                }
-                else
-                {
-                    std::tie(coord, deriv) = ownedVector(*vector.node);
-                }
-                break;
-            case Vector::Kind::Imported:
+            case Vector::Storage::Variable:
             {
-                const auto it = m_exported.find(vector.node);
-                if (it == m_exported.end()) throw std::logic_error("expression: the operator is not linearized");
-                coord = it->second.coord;
-                deriv = it->second.deriv;
+                const auto vectorsOfTheVariable = m_vectors.vectorsOf(*vector.node);
+                positions = vectorsOfTheVariable.positions;
+                derivatives = vectorsOfTheVariable.derivatives;
                 break;
             }
-            case Vector::Kind::Join:
-                for (std::size_t k = 0; k < vector.states.size(); ++k)
+
+            case Vector::Storage::Temporary:
+            {
+                for (std::size_t stateIndex = 0; stateIndex < vector.states.size(); ++stateIndex)
                 {
-                    const int piece = vector.pieces[k];
-                    if (vector.point) set(k, c.coords[piece].getId(vector.states[k]));
-                    else set(k, c.derivs[piece].getId(vector.states[k]));
+                    if (vector.slots[stateIndex] >= 0)
+                    {
+                        setOnState(stateIndex, m_vectors.temporaryVector(vector.states[stateIndex], vector.isPoint, vector.slots[stateIndex]));
+                    }
                 }
                 break;
+            }
+
+            case Vector::Storage::Kept:
+            {
+                for (std::size_t stateIndex = 0; stateIndex < vector.states.size(); ++stateIndex)
+                {
+                    setOnState(stateIndex, planWithVectors.keptVectors.at(static_cast<int>(index))[stateIndex]);
+                }
+                break;
+            }
+
+            case Vector::Storage::Imported:
+            {
+                const auto kept = m_keptValues.find(vector.node);
+                if (kept == m_keptValues.end())
+                {
+                    throw std::logic_error("expression: the operator is not linearized");
+                }
+                positions = kept->second.positions;
+                derivatives = kept->second.derivatives;
+                break;
+            }
+
+            case Vector::Storage::Join:
+            {
+                // the pieces come before the join in the plan: their vectors are known
+                for (std::size_t stateIndex = 0; stateIndex < vector.states.size(); ++stateIndex)
+                {
+                    const int piece = vector.pieces[stateIndex];
+                    auto* state = vector.states[stateIndex];
+                    if (vector.isPoint)
+                    {
+                        setOnState(stateIndex, planWithVectors.positionVectors[piece].getId(state));
+                    }
+                    else
+                    {
+                        setOnState(stateIndex, planWithVectors.derivativeVectors[piece].getId(state));
+                    }
+                }
+                break;
+            }
         }
     }
 }
+
 
 /*****************************************************************************************
  * Execution
  *****************************************************************************************/
 
-void Program::run(Compiled& c)
+void Program::run(PlanWithVectors& planWithVectors)
 {
-    if (!c.allocated) allocate(c);
-    resolve(c);
-    for (const auto& i : c.plan.instructions) execute(i, c);
+    findTheVectors(planWithVectors);
 
-    for (const auto& [node, s] : c.plan.results) m_values[node] = c.scalars[s];
-    for (const auto& [node, v] : c.plan.exports) m_exported[node] = { c.coords[v], c.derivs[v], m_tick };
+    for (const Task& task : planWithVectors.plan.tasks)
+    {
+        execute(task, planWithVectors);
+    }
+
+    recordTheResults(planWithVectors);
 }
 
-void Program::written(const Node& variable)
+/// After a run: the new versions of the assigned variables, the evaluated scalars, and what the
+/// linearizations left in the components and in the kept vectors.
+void Program::recordTheResults(const PlanWithVectors& planWithVectors)
 {
-    m_writtenAt[&variable] = ++m_tick;
+    const Plan& plan = planWithVectors.plan;
 
-    const auto binding = bindingOf(variable);
-    if (!binding || !binding->scene) return;
-    core::MechanicalParams mp(m_mparams);
-    if (variable.space == Space::Point)
-        common::DifferentialOperations::pushforwardCoord(m_context.mappingGraph(), mp, binding->point);
-    else if (variable.space == Space::Tangent)
-        common::DifferentialOperations::pushforwardTangent(m_context.mappingGraph(), mp, binding->deriv);
+    for (const Statement& statement : plan.statements)
+    {
+        if (statement.kind == Statement::Kind::Assign)
+        {
+            newVersionOf(*statement.target);
+        }
+    }
+
+    for (const auto& [scalar, index] : plan.evaluatedScalars)
+    {
+        m_evaluatedScalars[scalar] = planWithVectors.scalars[index];
+    }
+
+    for (const ComponentState& state : plan.componentStatesAtEnd)
+    {
+        m_componentStates[{ state.component, state.isGeometricStiffness }] = { state.preparedFor, versionsOf(state.variables) };
+    }
+
+    for (const KeptValue& kept : plan.keptValues)
+    {
+        m_keptValues[kept.node] = { planWithVectors.positionVectors[kept.vector],
+                                    planWithVectors.derivativeVectors[kept.vector],
+                                    versionsOf(kept.variables) };
+    }
 }
 
 /// The only place calling the components.
-void Program::execute(const Instruction& i, Compiled& c)
+void Program::execute(const Task& task, PlanWithVectors& planWithVectors)
 {
-    const auto& vectors = c.plan.vectors;
-    const auto X = [&](int v) { return c.coords[v]; };
-    const auto D = [&](int v) { return c.derivs[v]; };
-    const auto covers = [&](int v, core::behavior::BaseMechanicalState* s)
-    {
-        return v >= 0 && std::binary_search(vectors[v].states.begin(), vectors[v].states.end(), s);
-    };
-    const auto id = [&](int v, core::behavior::BaseMechanicalState* s) -> core::VecId
-    {
-        if (!covers(v, s)) return core::VecId::null();
-        if (vectors[v].point) return c.coords[v].getId(s);
-        return c.derivs[v].getId(s);
-    };
-    core::MechanicalParams mp(m_mparams);
+    const auto& vectors = planWithVectors.plan.vectors;
+    auto& scalars = planWithVectors.scalars;
 
-    switch (i.kind)
+    const auto positions = [&](int vector) { return planWithVectors.positionVectors[vector]; };
+    const auto derivatives = [&](int vector) { return planWithVectors.derivativeVectors[vector]; };
+    const auto isOnState = [&](int vector, core::behavior::BaseMechanicalState* state)
     {
-        case Kind::Clear:
-            for (auto* s : vectors[i.out].states) s->resetVec(&mp, id(i.out, s));
-            break;
-        case Kind::VOp:
-            for (auto* s : vectors[i.out].states)
+        return vector >= 0 && std::binary_search(vectors[vector].states.begin(), vectors[vector].states.end(), state);
+    };
+    const auto vectorOnState = [&](int vector, core::behavior::BaseMechanicalState* state) -> core::VecId
+    {
+        if (!isOnState(vector, state))
+        {
+            return core::VecId::null();
+        }
+        if (vectors[vector].isPoint)
+        {
+            return planWithVectors.positionVectors[vector].getId(state);
+        }
+        return planWithVectors.derivativeVectors[vector].getId(state);
+    };
+
+    const int output = task.output;
+    const auto input = [&](std::size_t position) { return position < task.inputs.size() ? task.inputs[position] : -1; };
+    core::MechanicalParams mechanicalParams(m_mechanicalParams);
+
+    switch (task.action)
+    {
+        case Action::SetToZero:
+        {
+            for (auto* state : vectors[output].states)
             {
-                if (i.a == i.out && !covers(i.b, s)) continue; // out = out
-                s->vOp(&mp, id(i.out, s), id(i.a, s), id(i.b, s), i.factor);
+                state->resetVec(&mechanicalParams, vectorOnState(output, state));
             }
             break;
-        case Kind::Project:
+        }
+
+        case Action::CombineVectors:
+        {
+            // output = first + factor * second, on each state of the output
+            const int first = input(0);
+            const int second = input(1);
+            for (auto* state : vectors[output].states)
+            {
+                const bool leavesTheOutputUnchanged = first == output && !isOnState(second, state);
+                if (!leavesTheOutputUnchanged)
+                {
+                    state->vOp(&mechanicalParams, vectorOnState(output, state), vectorOnState(first, state),
+                               vectorOnState(second, state), task.factor);
+                }
+            }
+            break;
+        }
+
+        case Action::ProjectResponse:
+        {
             // the constraints on the states of the vector
-            mp.setDx(D(i.out));
+            mechanicalParams.setDx(derivatives(output));
             m_context.mappingGraph().algorithms.traverse_([&](core::behavior::BaseProjectiveConstraintSet& constraint)
             {
-                const auto& states = constraint.getMechanicalStates();
-                if (std::all_of(states.begin(), states.end(), [&](auto* s) { return covers(i.out, s); }))
+                const auto& constrainedStates = constraint.getMechanicalStates();
+                const bool isOnTheVector = std::all_of(constrainedStates.begin(), constrainedStates.end(),
+                                                       [&](auto* state) { return isOnState(output, state); });
+                if (isOnTheVector)
                 {
-                    constraint.projectResponse(&mp, D(i.out));
+                    constraint.projectResponse(&mechanicalParams, derivatives(output));
                 }
             });
             break;
-        case Kind::Written:
-        case Kind::Propagate:
-            written(*i.node);
-            break;
+        }
 
-        case Kind::Apply:
-            i.node->mapping->apply(&mp, X(i.out), X(i.a));
-            break;
-        case Kind::ApplyJ:
-            i.node->mapping->applyJ(&mp, D(i.out), D(i.a));
-            break;
-        case Kind::ApplyJT:
-            i.node->mapping->applyJT(&mp, D(i.out), D(i.a));
-            break;
-        case Kind::UpdateK:
-            i.node->mapping->updateK(&mp, D(i.a));
-            break;
-        case Kind::ApplyDJT:
-            mp.setDx(D(i.b));
-            mp.setF(D(i.a)); // some mappings read the cotangent in mparams instead of the argument
-            mp.setKFactor(i.factor);
-            i.node->mapping->applyDJT(&mp, D(i.out), D(i.a));
-            break;
-
-        case Kind::AddForce:
-            i.node->scalarFunction->addForce(&mp, D(i.out), X(i.a), D(i.b));
-            break;
-        case Kind::AddDForce:
-            mp.setKFactor(i.factor);
-            mp.setBFactor(i.factor2);
-            i.node->scalarFunction->addDForce(&mp, D(i.out), D(i.c), X(i.a), D(i.b));
-            break;
-        case Kind::AddMDx:
-            mp.setDx(D(i.b));
-            i.node->metric->addMDx(&mp, D(i.out), i.factor);
-            break;
-
-        case Kind::Energy:
-            c.scalars[i.out] = i.node->scalarFunction->getPotentialEnergy(&mp, X(i.a));
-            break;
-        case Kind::SquaredNorm:
-            c.scalars[i.out] = 0;
-            for (auto* s : vectors[i.a].states) c.scalars[i.out] += s->vDot(&mp, id(i.a, s), id(i.a, s));
-            break;
-        case Kind::Dot:
-            // on the states of both fields (zero elsewhere)
-            c.scalars[i.out] = 0;
-            for (auto* s : vectors[i.a].states)
+        case Action::PropagateToMappedStates:
+        {
+            if (task.node->space == Space::Point)
             {
-                const auto& other = vectors[i.b].states;
-                if (std::find(other.begin(), other.end(), s) != other.end())
+                common::DifferentialOperations::pushforwardCoord(m_context.mappingGraph(), mechanicalParams, positions(output));
+            }
+            else
+            {
+                common::DifferentialOperations::pushforwardTangent(m_context.mappingGraph(), mechanicalParams, derivatives(output));
+            }
+            break;
+        }
+
+        case Action::Apply:
+        {
+            task.node->mapping->apply(&mechanicalParams, positions(output), positions(input(0)));
+            break;
+        }
+
+        case Action::ApplyJ:
+        {
+            task.node->mapping->applyJ(&mechanicalParams, derivatives(output), derivatives(input(0)));
+            break;
+        }
+
+        case Action::ApplyJT:
+        {
+            task.node->mapping->applyJT(&mechanicalParams, derivatives(output), derivatives(input(0)));
+            break;
+        }
+
+        case Action::UpdateK:
+        {
+            task.node->mapping->updateK(&mechanicalParams, derivatives(input(0)));
+            break;
+        }
+
+        case Action::ApplyDJT:
+        {
+            const auto childForce = derivatives(input(0));
+            mechanicalParams.setDx(derivatives(input(1)));
+            mechanicalParams.setF(childForce); // some mappings read the child force in the parameters
+            mechanicalParams.setKFactor(task.factor);
+            task.node->mapping->applyDJT(&mechanicalParams, derivatives(output), childForce);
+            break;
+        }
+
+        case Action::AddForce:
+        {
+            task.node->scalarFunction->addForce(&mechanicalParams, derivatives(output), positions(input(0)), derivatives(input(1)));
+            break;
+        }
+
+        case Action::AddDForce:
+        {
+            mechanicalParams.setKFactor(task.factor);
+            mechanicalParams.setBFactor(task.secondFactor);
+            task.node->scalarFunction->addDForce(&mechanicalParams, derivatives(output), derivatives(input(2)),
+                                                 positions(input(0)), derivatives(input(1)));
+            break;
+        }
+
+        case Action::AddMDx:
+        {
+            mechanicalParams.setDx(derivatives(input(0)));
+            task.node->metric->addMDx(&mechanicalParams, derivatives(output), task.factor);
+            break;
+        }
+
+        case Action::GetPotentialEnergy:
+        {
+            scalars[output] = task.node->scalarFunction->getPotentialEnergy(&mechanicalParams, positions(input(0)));
+            break;
+        }
+
+        case Action::SquaredNorm:
+        {
+            const int field = input(0);
+            scalars[output] = 0;
+            for (auto* state : vectors[field].states)
+            {
+                scalars[output] += state->vDot(&mechanicalParams, vectorOnState(field, state), vectorOnState(field, state));
+            }
+            break;
+        }
+
+        case Action::Dot:
+        {
+            // on the states of both fields (zero elsewhere)
+            const int cotangent = input(0);
+            const int tangent = input(1);
+            scalars[output] = 0;
+            for (auto* state : vectors[cotangent].states)
+            {
+                if (isOnState(tangent, state))
                 {
-                    c.scalars[i.out] += s->vDot(&mp, id(i.a, s), id(i.b, s));
+                    scalars[output] += state->vDot(&mechanicalParams, vectorOnState(cotangent, state), vectorOnState(tangent, state));
                 }
             }
             break;
-        case Kind::SetScalar:
-            c.scalars[i.out] = i.factor;
+        }
+
+        case Action::SetScalar:
+        {
+            scalars[output] = task.factor;
             break;
-        case Kind::AddScalar:
-            c.scalars[i.out] += i.factor * c.scalars[i.a];
+        }
+
+        case Action::AddScalar:
+        {
+            scalars[output] += task.factor * scalars[input(0)];
             break;
+        }
     }
 
-    if (i.isComponentCall()) ++m_nbComponentCalls;
-    if (i.prepares.component) m_held[{ i.prepares.component, i.prepares.what }] = { i.prepares.node, m_tick };
+    if (task.callsAComponent())
+    {
+        ++m_numberOfComponentCalls;
+    }
 }
 
 }  // namespace sofa::simulation::expression

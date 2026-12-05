@@ -74,7 +74,7 @@ SOFA_SIMULATION_EXPRESSION_API std::string formula(const Scalar& s, const std::s
 SOFA_SIMULATION_EXPRESSION_API std::string formula(const Field& f, const std::string& name = "f");
 
 /// Formula of the application of the operator to its seed: "A(dx) = ...".
-SOFA_SIMULATION_EXPRESSION_API std::string formula(const LinOp& op, const std::string& name = "A");
+SOFA_SIMULATION_EXPRESSION_API std::string formula(const LinearOperator& linearOperator, const std::string& name = "A");
 
 /**
  * @brief Readable names and one-level formulas of the nodes of expressions.

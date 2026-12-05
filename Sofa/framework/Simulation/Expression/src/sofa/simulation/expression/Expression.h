@@ -25,7 +25,7 @@
 
 /**
  * @file Expression.h
- * @brief Expressions: what users manipulate (Scalar, Field, LinOp) and how to combine them.
+ * @brief Expressions: what users manipulate (Scalar, Field, LinearOperator) and how to combine them.
  * Building an expression evaluates nothing. Their nodes are in impl/Graph.h.
  */
 namespace sofa::simulation::expression
@@ -69,11 +69,11 @@ public:
  * @brief A linear operator, e.g. a Hessian. It is an expression linear in a variable, its
  * seed: applying the operator to t replaces the seed by t. A null output is the zero operator.
  */
-class SOFA_SIMULATION_EXPRESSION_API LinOp
+class SOFA_SIMULATION_EXPRESSION_API LinearOperator
 {
 public:
-    LinOp() = default;
-    LinOp(std::shared_ptr<Graph> graph, NodePtr seed, NodePtr output)
+    LinearOperator() = default;
+    LinearOperator(std::shared_ptr<Graph> graph, NodePtr seed, NodePtr output)
         : m_graph(std::move(graph)), m_seed(std::move(seed)), m_output(std::move(output)) {}
 
     [[nodiscard]] const NodePtr& seed() const { return m_seed; }
@@ -96,10 +96,10 @@ SOFA_SIMULATION_EXPRESSION_API Field operator+(const Field& a, const Field& b);
 SOFA_SIMULATION_EXPRESSION_API Field operator-(const Field& a, const Field& b);
 SOFA_SIMULATION_EXPRESSION_API Field operator-(const Field& a);
 SOFA_SIMULATION_EXPRESSION_API Field operator*(SReal a, const Field& f);
-SOFA_SIMULATION_EXPRESSION_API LinOp operator+(const LinOp& a, const LinOp& b);
-SOFA_SIMULATION_EXPRESSION_API LinOp operator-(const LinOp& a, const LinOp& b);
-SOFA_SIMULATION_EXPRESSION_API LinOp operator-(const LinOp& a);
-SOFA_SIMULATION_EXPRESSION_API LinOp operator*(SReal a, const LinOp& op);
+SOFA_SIMULATION_EXPRESSION_API LinearOperator operator+(const LinearOperator& a, const LinearOperator& b);
+SOFA_SIMULATION_EXPRESSION_API LinearOperator operator-(const LinearOperator& a, const LinearOperator& b);
+SOFA_SIMULATION_EXPRESSION_API LinearOperator operator-(const LinearOperator& a);
+SOFA_SIMULATION_EXPRESSION_API LinearOperator operator*(SReal a, const LinearOperator& linearOperator);
 
 /// The point x moved along the tangent t: x (+) t.
 SOFA_SIMULATION_EXPRESSION_API Field retract(const Field& x, const Field& t);
@@ -119,6 +119,6 @@ SOFA_SIMULATION_EXPRESSION_API Scalar dot(const Field& c, const Field& t);
  */
 SOFA_SIMULATION_EXPRESSION_API Field substitute(const Field& e, const Field& what, const Field& by);
 SOFA_SIMULATION_EXPRESSION_API Scalar substitute(const Scalar& e, const Field& what, const Field& by);
-SOFA_SIMULATION_EXPRESSION_API LinOp substitute(const LinOp& op, const Field& what, const Field& by);
+SOFA_SIMULATION_EXPRESSION_API LinearOperator substitute(const LinearOperator& linearOperator, const Field& what, const Field& by);
 
 }  // namespace sofa::simulation::expression

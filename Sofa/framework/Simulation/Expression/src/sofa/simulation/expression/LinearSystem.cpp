@@ -50,19 +50,19 @@ const void* componentOf(const Node& n)
 
 }  // namespace
 
-LinearSystem::LinearSystem(Program& program, LinOp op, core::behavior::LinearSolver* solver)
-    : m_program(program), m_op(std::move(op)), m_solver(solver)
+LinearSystem::LinearSystem(Program& program, LinearOperator linearOperator, core::behavior::LinearSolver* solver)
+    : m_program(program), m_operator(std::move(linearOperator)), m_solver(solver)
 {
     if (!m_solver || !m_solver->getLinearSystem())
     {
         throw std::logic_error("expression: a LinearSolver with a linear system is required");
     }
-    if (m_op.isZero())
+    if (m_operator.isZero())
     {
         return;
     }
 
-    match(m_op.output(), 1);
+    match(m_operator.output(), 1);
 
     // One factor per kind of product, shared by all the components
     auto factorOf = [this](char kind, SReal& factor)
@@ -93,41 +93,41 @@ LinearSystem::LinearSystem(Program& program, LinOp op, core::behavior::LinearSol
 void LinearSystem::match(const NodePtr& node, SReal coefficient)
 {
     const Node& n = *node;
-    switch (n.op)
+    switch (n.operation)
     {
-        case Op::Zero:
+        case Operation::Zero:
             return;
 
         // structure on the output side
-        case Op::Sum:
-        case Op::Join:
+        case Operation::Sum:
+        case Operation::Join:
             for (const auto& term : n.inputs) match(term, coefficient);
             return;
-        case Op::Scale:
+        case Operation::Scale:
             match(n.inputs[0], coefficient * n.factor);
             return;
-        case Op::Project: // applied by the linear system itself
+        case Operation::Project: // applied by the linear system itself
             match(n.inputs[0], coefficient);
             return;
-        case Op::Pullback: // J^T (.) J: the linear system assembles through the mappings
+        case Operation::Pullback: // J^T (.) J: the linear system assembles through the mappings
             match(n.inputs[1], coefficient);
             return;
 
         // products of the components, SOFA signs: K = -dg/dx, B = -dg/dr
-        case Op::MetricProduct:
+        case Operation::MetricProduct:
             m_contributions[{'M', componentOf(n)}] += coefficient * inputCoefficient(n.inputs[1]);
             m_point = m_point ? m_point : rootOf(n.inputs[0].get());
             return;
-        case Op::GradientDerivative:
+        case Operation::GradientDerivative:
         {
             const SReal c = coefficient * inputCoefficient(n.inputs[2]);
             m_contributions[{'K', componentOf(n)}] += -c * n.factor;
-            m_contributions[{'B', componentOf(n)}] += -c * n.factor2;
+            m_contributions[{'B', componentOf(n)}] += -c * n.secondFactor;
             m_point = m_point ? m_point : rootOf(n.inputs[0].get());
             m_rate = m_rate ? m_rate : rootOf(n.inputs[1].get());
             return;
         }
-        case Op::PullbackDerivative: // geometric stiffness
+        case Operation::PullbackDerivative: // geometric stiffness
             m_contributions[{'K', componentOf(n)}] += -coefficient * inputCoefficient(n.inputs[2]);
             m_point = m_point ? m_point : rootOf(n.inputs[0].get());
             if (std::find(m_mappingCotangents.begin(), m_mappingCotangents.end(), n.inputs[1].get()) == m_mappingCotangents.end())
@@ -144,13 +144,13 @@ void LinearSystem::match(const NodePtr& node, SReal coefficient)
 SReal LinearSystem::inputCoefficient(const NodePtr& t) const
 {
     const Node& n = *t;
-    if (t == m_op.seed()) return 1;
-    switch (n.op)
+    if (t == m_operator.seed()) return 1;
+    switch (n.operation)
     {
-        case Op::Scale: return n.factor * inputCoefficient(n.inputs[0]);
-        case Op::Project: return inputCoefficient(n.inputs[0]);
-        case Op::Pushforward: return inputCoefficient(n.inputs[1]);
-        case Op::Join:
+        case Operation::Scale: return n.factor * inputCoefficient(n.inputs[0]);
+        case Operation::Project: return inputCoefficient(n.inputs[0]);
+        case Operation::Pushforward: return inputCoefficient(n.inputs[1]);
+        case Operation::Join:
         {
             const SReal c = inputCoefficient(n.inputs.front());
             for (const auto& piece : n.inputs)
@@ -168,14 +168,14 @@ SReal LinearSystem::inputCoefficient(const NodePtr& t) const
 const Node* LinearSystem::rootOf(const Node* n)
 {
     // walk back the maps (points) and the pushforwards (rates) to the root states
-    switch (n->op)
+    switch (n->operation)
     {
-        case Op::Map: return rootOf(n->inputs[0].get());
-        case Op::Pushforward: return rootOf(n->inputs[1].get());
-        case Op::Join:
+        case Operation::Map: return rootOf(n->inputs[0].get());
+        case Operation::Pushforward: return rootOf(n->inputs[1].get());
+        case Operation::Join:
             for (const auto& piece : n->inputs)
             {
-                if (piece->op != Op::Map && piece->op != Op::Pushforward) return piece.get();
+                if (piece->operation != Operation::Map && piece->operation != Operation::Pushforward) return piece.get();
             }
             return rootOf(n->inputs.front().get());
         default: return n;
@@ -184,24 +184,24 @@ const Node* LinearSystem::rootOf(const Node* n)
 
 void LinearSystem::assemble()
 {
-    if (m_op.isZero()) return;
+    if (m_operator.isZero()) return;
 
     // the components hold the linearization: forces, mappings, geometric stiffness
-    m_program.linearize(m_op);
+    m_program.linearize(m_operator);
 
-    core::MechanicalParams mp(m_program.m_mparams);
+    core::MechanicalParams mp(m_program.mechanicalParams());
     if (m_point)
     {
-        const auto point = m_program.bindingOf(*m_point);
-        if (!point || !point->scene)
+        const auto point = m_program.m_vectors.bindingOf(*m_point);
+        if (!point || !point->isInTheScene)
         {
             throw std::logic_error("expression: the operator is linearized at a point which is not a variable of the scene");
         }
-        mp.setX(point->point);
+        mp.setX(point->positions);
     }
     if (m_rate)
     {
-        if (const auto rate = m_program.bindingOf(*m_rate); rate && rate->scene) mp.setV(rate->deriv);
+        if (const auto rate = m_program.m_vectors.bindingOf(*m_rate); rate && rate->isInTheScene) mp.setV(rate->derivatives);
     }
 
     // the mappings read the cotangent of their geometric stiffness in the force vector of
@@ -209,10 +209,10 @@ void LinearSystem::assemble()
     const core::MultiVecDerivId force = core::vec_id::write_access::force;
     for (const Node* c : m_mappingCotangents)
     {
-        const auto& kept = m_program.m_exported.at(c);
+        const auto& kept = m_program.m_keptValues.at(c);
         for (auto* state : c->states)
         {
-            state->vOp(&mp, force.getId(state), core::ConstVecId::null(), kept.deriv.getId(state), -1.0);
+            state->vOp(&mp, force.getId(state), core::ConstVecId::null(), kept.derivatives.getId(state), -1.0);
         }
     }
 
@@ -225,7 +225,7 @@ void LinearSystem::assemble()
 
 void LinearSystem::solve(const Field& rhs, const Field& solution)
 {
-    if (solution.node()->op != Op::Variable || solution.space() != Space::Tangent)
+    if (solution.node()->operation != Operation::Variable || solution.space() != Space::Tangent)
     {
         throw std::logic_error("expression: the solution of a linear system must be a tangent variable");
     }
@@ -238,7 +238,7 @@ void LinearSystem::solve(const Field& rhs, const Field& solution)
     m_solver->solveSystem();
     system->dispatchSystemSolution(u);
 
-    m_program.written(*solution.node());
+    m_program.variableWasWritten(solution);
 }
 
 }  // namespace sofa::simulation::expression

@@ -27,28 +27,27 @@ namespace sofa::simulation::expression
 {
 
 /**
- * @brief The order between the instructions of a plan: for each instruction, the instructions
- * which must be finished before it starts. Called by compile().
+ * @brief The order between the tasks of a plan: for each task, the tasks which must be finished
+ * before it starts. Called by compile().
  *
- * An instruction reads and writes resources:
- * - a vector, on each of its states: the storage, not the name. Two temporaries sharing a vector
- *   of the pool, or two variables bound to the same vector of the scene, are the same resource;
- *   the vectors of a join are its pieces;
+ * Each task reads and writes resources, named by a readable text:
+ * - a vector on a state: its storage, not its name. Two temporaries sharing a vector of the
+ *   Program, or two variables bound to the same vector of the scene, are the same resource;
  * - a scalar;
- * - a component: its calls keep the order of the plan, since a component can keep a hidden state
- *   from one call to the next (e.g. addForce prepares addDForce);
- * - the mappings of the scene, written when a variable of the scene is pushed to the mapped
- *   states (Propagate).
- * Methods adding to their output (addForce, addDForce, addMDx, applyJT, applyDJT, and the
- * projection) read and write it. Instruction B waits for an earlier instruction A if
- * - A writes a resource that B reads (B needs the result of A),
- * - A reads a resource that B writes (B must not overwrite it before A read it),
- * - both write the same resource (the last value is B's; for additions, the order of the sum is
- *   the one of the plan, so that the results do not change).
- * Only the direct dependencies are kept: if B waits for A and C waits for B, C does not list A.
- * The bookkeeping instructions (Written) are not tasks: they have no dependency.
+ * - a component: its calls keep the order of the plan, since a component keeps data from one
+ *   call to the next (e.g. addForce prepares addDForce);
+ * - the mappings of the scene, called when a variable of the scene is pushed to the mapped states.
+ *
+ * The tasks adding to their output (addForce, addDForce, addMDx, applyJT, applyDJT, and the
+ * projection) read it and write it. Task B waits for an earlier task A if:
+ * - A writes a resource that B reads: B needs the result of A;
+ * - A reads a resource that B writes: B must not overwrite it before A has read it;
+ * - both write the same resource: the last value must be B's. For two additions, keeping the
+ *   order of the plan keeps the same rounding as a run on one thread.
+ *
+ * Only the direct dependencies are kept: if B waits for A, and C waits for B, C does not list A.
  */
 SOFA_SIMULATION_EXPRESSION_API sofa::type::vector<sofa::type::vector<int>> dependenciesOf(const Plan& plan,
-                                                                                    const CompileOptions& options);
+                                                                                         const CompileOptions& options);
 
 }  // namespace sofa::simulation::expression

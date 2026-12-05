@@ -69,8 +69,8 @@ struct IncrementalPotentialIntegrationScheme::Model
     expr::Field rhs;                    ///< -P grad Phi, P being the projective constraints
     expr::Scalar phi;                   ///< the incremental potential, at x
     expr::Scalar slope;                 ///< -<b, dv> = <grad Phi, dv>: derivative of Phi along dv
-    expr::LinOp A;                      ///< Hessian of Phi, at x
-    expr::LinOp M;                      ///< mass, at x
+    expr::LinearOperator A;             ///< Hessian of Phi, at x
+    expr::LinearOperator M;             ///< mass, at x
 
     // Linear systems: the linear solver of the scene, applied to an operator
     core::behavior::LinearSolver* solver;

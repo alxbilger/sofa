@@ -20,14 +20,18 @@
 * Contact information: contact@sofa-framework.org                             *
 ******************************************************************************/
 #include <sofa/simulation/expression/impl/Dependencies.h>
+#include <sofa/simulation/expression/inspection/Formula.h>
 
 #include <sofa/core/BaseMapping.h>
 #include <sofa/core/behavior/BaseForceField.h>
 #include <sofa/core/behavior/BaseMass.h>
+#include <sofa/core/behavior/BaseMechanicalState.h>
 
 #include <algorithm>
 #include <map>
 #include <set>
+#include <cstdint>
+#include <sstream>
 
 namespace sofa::simulation::expression
 {
@@ -35,242 +39,340 @@ namespace sofa::simulation::expression
 namespace
 {
 
-using Kind = Instruction::Kind;
+using Action = Task::Action;
 
-/// Something an instruction reads or writes.
-struct Resource
-{
-    enum class Kind
-    {
-        SceneVector,     ///< state, vector of the scene (type, index)
-        OwnedVector,     ///< state, variable owned by the Program
-        TemporaryVector, ///< state, point or not, slot in the pool of the Program
-        KeptVector,      ///< state, vector of the plan
-        ImportedVector,  ///< state, node kept by a linearization
-        Scalar,          ///< index of the scalar
-        Component,       ///< the component (its address as the most derived object)
-        SceneMappings    ///< the mappings of the scene, called when a variable is propagated
-    };
-    Kind kind;
-    const void* state { nullptr };
-    const void* node { nullptr };
-    int i { 0 }, j { 0 };
-
-    auto operator<=>(const Resource&) const = default;
-};
-
+/// A resource read or written by a task, e.g. "vector position of state X" or "component psi".
 struct Access
 {
-    Resource resource;
-    bool write;
+    std::string resource;
+    bool isWrite;
 };
 
-class Accesses
+/**
+ * A readable and unique text for an object of the scene: its name, and its address. The address
+ * is the one of the most derived object: a mass, which is also a force field, gives the same text
+ * through both of its base classes.
+ */
+std::string textOf(const core::objectmodel::Base* object)
 {
-public:
-    Accesses(const Plan& plan, const CompileOptions& options) : m_plan(plan), m_options(options)
-    {
-        // the mappings called by the plan: a propagation calls them too
-        for (const auto& i : plan.instructions)
-            if (i.node && i.node->mapping && i.isComponentCall()) addOnce(m_mappings, componentOf(i));
-    }
+    std::ostringstream text;
+    text << FormulaWriter::componentName(object) << " (" << dynamic_cast<const void*>(object) << ")";
+    return text.str();
+}
 
-    /// What the instruction reads and writes.
-    sofa::type::vector<Access> of(const Instruction& i) const
+/// The component called by the task, or nullptr.
+const core::objectmodel::Base* componentCalledBy(const Task& task)
+{
+    if (!task.node || !task.callsAComponent())
     {
-        sofa::type::vector<Access> result;
-        const auto read = [&](int v) { vector(v, false, result); };
-        const auto write = [&](int v) { vector(v, true, result); };
-        const auto add = [&](int v) { read(v); write(v); }; // out += ...
-        const auto scalar = [&](int s, bool w) { result.push_back({ { Resource::Kind::Scalar, nullptr, nullptr, s }, w }); };
-        if (i.isComponentCall() && componentOf(i)) result.push_back({ { Resource::Kind::Component, nullptr, componentOf(i) }, true });
-
-        switch (i.kind)
-        {
-            case Kind::Written:
-                break;
-            case Kind::Clear:
-                write(i.out);
-                break;
-            case Kind::VOp:
-                read(i.a); read(i.b); write(i.out);
-                break;
-            case Kind::Project:
-                add(i.out);
-                result.push_back({ { Resource::Kind::Component, nullptr, &s_projectiveConstraints }, true });
-                break;
-            case Kind::Propagate:
-                read(i.out);
-                result.push_back({ { Resource::Kind::SceneMappings }, true });
-                for (const void* m : m_mappings) result.push_back({ { Resource::Kind::Component, nullptr, m }, true });
-                break;
-            case Kind::Apply:
-            case Kind::ApplyJ:
-                read(i.a); write(i.out);
-                break;
-            case Kind::UpdateK:
-                read(i.a);
-                break;
-            case Kind::ApplyJT:
-            case Kind::ApplyDJT:
-            case Kind::AddForce:
-            case Kind::AddDForce:
-            case Kind::AddMDx:
-                read(i.a); read(i.b); read(i.c); add(i.out);
-                break;
-            case Kind::Energy:
-                read(i.a); scalar(i.out, true);
-                break;
-            case Kind::SquaredNorm:
-                read(i.a); scalar(i.out, true);
-                break;
-            case Kind::Dot:
-                read(i.a); read(i.b); scalar(i.out, true);
-                break;
-            case Kind::SetScalar:
-                scalar(i.out, true);
-                break;
-            case Kind::AddScalar:
-                scalar(i.a, false); scalar(i.out, false); scalar(i.out, true);
-                break;
-        }
-        return result;
-    }
-
-private:
-    /// The component called, as the address of the most derived object: a mass is also a force
-    /// field, and both base classes must give the same resource.
-    static const void* componentOf(const Instruction& i)
-    {
-        if (!i.node) return nullptr;
-        if (i.node->mapping) return dynamic_cast<const void*>(i.node->mapping);
-        if (i.node->scalarFunction) return dynamic_cast<const void*>(i.node->scalarFunction);
-        if (i.node->metric) return dynamic_cast<const void*>(i.node->metric);
         return nullptr;
     }
 
-    static void addOnce(sofa::type::vector<const void*>& list, const void* item)
+    if (task.node->mapping)
     {
-        if (item && std::find(list.begin(), list.end(), item) == list.end()) list.push_back(item);
+        return task.node->mapping;
     }
-
-    /// The storage of vector v, on each of its states.
-    void vector(int v, bool write, sofa::type::vector<Access>& result) const
+    if (task.node->metric)
     {
-        if (v < 0) return;
-        for (auto* state : m_plan.vectors[v].states) storage(v, state, write, result);
+        return task.node->metric;
     }
+    return task.node->scalarFunction;
+}
 
-    void storage(int v, const core::behavior::BaseMechanicalState* state, bool write, sofa::type::vector<Access>& result) const
+std::string componentResource(const core::objectmodel::Base* component)
+{
+    return "component " + textOf(component);
+}
+
+/// What the tasks of a plan read and write.
+class Accesses
+{
+public:
+    Accesses(const Plan& plan, const CompileOptions& options)
+        : m_plan(plan)
+        , m_options(options)
     {
-        const auto& vector = m_plan.vectors[v];
-        const auto it = std::find(vector.states.begin(), vector.states.end(), state);
-        if (it == vector.states.end()) return;
-        const auto k = static_cast<std::size_t>(it - vector.states.begin());
-
-        Resource r { Resource::Kind::TemporaryVector, state };
-        switch (vector.kind)
+        // Pushing a variable to the mapped states calls the mappings: the mappings the plan calls
+        for (const Task& task : plan.tasks)
         {
-            case Vector::Kind::Join:
-                storage(vector.pieces[k], state, write, result);
-                return;
-            case Vector::Kind::Temporary:
-                if (vector.slots[k] < 0) return; // never used
-                r.i = vector.point;
-                r.j = vector.slots[k];
-                break;
-            case Vector::Kind::Kept:
-                r.kind = Resource::Kind::KeptVector;
-                r.i = v;
-                break;
-            case Vector::Kind::Imported:
-                r.kind = Resource::Kind::ImportedVector;
-                r.node = vector.node;
-                break;
-            case Vector::Kind::Variable:
+            const auto* component = componentCalledBy(task);
+            if (component && task.node->mapping)
             {
-                const auto id = m_options.sceneVectorOf ? m_options.sceneVectorOf(vector.node, state) : core::VecId::null();
-                if (id.isNull())
+                const std::string resource = componentResource(component);
+                if (std::find(m_mappings.begin(), m_mappings.end(), resource) == m_mappings.end())
                 {
-                    r.kind = Resource::Kind::OwnedVector;
-                    r.node = vector.node;
+                    m_mappings.push_back(resource);
                 }
-                else
+            }
+        }
+    }
+
+    sofa::type::vector<Access> of(const Task& task) const
+    {
+        sofa::type::vector<Access> accesses;
+
+        // the calls of a component keep their order: it keeps data from one call to the next
+        if (const auto* component = componentCalledBy(task))
+        {
+            accesses.push_back({ componentResource(component), true });
+        }
+
+        switch (task.action)
+        {
+            case Action::SetToZero:
+            {
+                addVector(task.output, true, accesses);
+                break;
+            }
+
+            case Action::CombineVectors:
+            case Action::Apply:
+            case Action::ApplyJ:
+            {
+                addInputs(task, accesses);
+                addVector(task.output, true, accesses);
+                break;
+            }
+
+            case Action::UpdateK:
+            {
+                addInputs(task, accesses);
+                break;
+            }
+
+            case Action::ProjectResponse:
+            {
+                addVector(task.output, false, accesses);
+                addVector(task.output, true, accesses);
+                accesses.push_back({ "the projective constraints", true });
+                break;
+            }
+
+            case Action::PropagateToMappedStates:
+            {
+                addVector(task.output, false, accesses);
+                accesses.push_back({ "the mapped states", true });
+                for (const auto& mapping : m_mappings)
                 {
-                    r.kind = Resource::Kind::SceneVector;
-                    r.i = static_cast<int>(id.getType());
-                    r.j = static_cast<int>(id.getIndex());
+                    accesses.push_back({ mapping, true });
                 }
                 break;
             }
+
+            case Action::ApplyJT:
+            case Action::ApplyDJT:
+            case Action::AddForce:
+            case Action::AddDForce:
+            case Action::AddMDx:
+            {
+                // they add to their output: they read it and write it
+                addInputs(task, accesses);
+                addVector(task.output, false, accesses);
+                addVector(task.output, true, accesses);
+                break;
+            }
+
+            case Action::GetPotentialEnergy:
+            case Action::SquaredNorm:
+            case Action::Dot:
+            {
+                addInputs(task, accesses);
+                accesses.push_back({ "scalar " + std::to_string(task.output), true });
+                break;
+            }
+
+            case Action::SetScalar:
+            {
+                accesses.push_back({ "scalar " + std::to_string(task.output), true });
+                break;
+            }
+
+            case Action::AddScalar:
+            {
+                accesses.push_back({ "scalar " + std::to_string(task.inputs[0]), false });
+                accesses.push_back({ "scalar " + std::to_string(task.output), false });
+                accesses.push_back({ "scalar " + std::to_string(task.output), true });
+                break;
+            }
         }
-        result.push_back({ r, write });
+
+        return accesses;
     }
 
-    static inline const char s_projectiveConstraints = 0; ///< all the projective constraints, as one resource
+private:
+    void addInputs(const Task& task, sofa::type::vector<Access>& accesses) const
+    {
+        for (const int input : task.inputs)
+        {
+            addVector(input, false, accesses);
+        }
+    }
+
+    /// The storage of the vector, on each of its states.
+    void addVector(int vector, bool isWrite, sofa::type::vector<Access>& accesses) const
+    {
+        if (vector < 0)
+        {
+            return;
+        }
+
+        const Vector& planVector = m_plan.vectors[vector];
+        for (std::size_t stateIndex = 0; stateIndex < planVector.states.size(); ++stateIndex)
+        {
+            const std::string storage = storageOf(vector, stateIndex);
+            if (!storage.empty())
+            {
+                accesses.push_back({ storage + " of state " + textOf(planVector.states[stateIndex]), isWrite });
+            }
+        }
+    }
+
+    /// The storage of the vector on one of its states: the same text for two vectors sharing it.
+    std::string storageOf(int vector, std::size_t stateIndex) const
+    {
+        const Vector& planVector = m_plan.vectors[vector];
+        const std::string kind = planVector.isPoint ? "positions" : "derivatives";
+
+        switch (planVector.storage)
+        {
+            case Vector::Storage::Join:
+            {
+                const int piece = planVector.pieces[stateIndex];
+                const auto& pieceStates = m_plan.vectors[piece].states;
+                const auto* state = planVector.states[stateIndex];
+                const auto position = std::find(pieceStates.begin(), pieceStates.end(), state) - pieceStates.begin();
+                return storageOf(piece, static_cast<std::size_t>(position));
+            }
+
+            case Vector::Storage::Temporary:
+                return "temporary vector of " + kind + " " + std::to_string(planVector.slots[stateIndex]);
+
+            case Vector::Storage::Kept:
+                return "kept vector " + std::to_string(vector);
+
+            case Vector::Storage::Imported:
+                return "imported vector " + planVector.name + " (" + std::to_string(reinterpret_cast<std::uintptr_t>(planVector.node)) + ")";
+
+            case Vector::Storage::Variable:
+            {
+                const auto* state = planVector.states[stateIndex];
+                const auto sceneVector = m_options.sceneVectorOf ? m_options.sceneVectorOf(planVector.node, state)
+                                                                 : core::VecId::null();
+                if (sceneVector.isNull())
+                {
+                    return "variable " + planVector.name + " (" + std::to_string(reinterpret_cast<std::uintptr_t>(planVector.node)) + ")";
+                }
+                return "scene vector " + sceneVector.getName();
+            }
+        }
+        return {};
+    }
 
     const Plan& m_plan;
     const CompileOptions& m_options;
-    sofa::type::vector<const void*> m_mappings;
+    sofa::type::vector<std::string> m_mappings;
 };
 
-/// Keeps only the direct dependencies: p is removed from the dependencies of i if another
-/// dependency of i already waits for p.
-sofa::type::vector<sofa::type::vector<int>> withoutIndirect(const sofa::type::vector<std::set<int>>& all)
+/**
+ * Keeps only the direct dependencies: A is removed from the dependencies of a task if another of
+ * its dependencies already waits for A.
+ */
+sofa::type::vector<sofa::type::vector<int>> withoutIndirectDependencies(const sofa::type::vector<std::set<int>>& dependencies)
 {
-    const std::size_t n = all.size();
-    std::vector<std::vector<bool>> waitsFor(n, std::vector<bool>(n, false)); // directly or not
-    sofa::type::vector<sofa::type::vector<int>> direct(n);
-    for (std::size_t i = 0; i < n; ++i)
+    const std::size_t numberOfTasks = dependencies.size();
+
+    // waitsFor[task][other]: the task waits for the other one, directly or not
+    std::vector<std::vector<bool>> waitsFor(numberOfTasks, std::vector<bool>(numberOfTasks, false));
+    sofa::type::vector<sofa::type::vector<int>> direct(numberOfTasks);
+
+    for (std::size_t task = 0; task < numberOfTasks; ++task)
     {
-        for (const int p : all[i])
+        for (const int dependency : dependencies[task])
         {
-            waitsFor[i][p] = true;
-            for (std::size_t k = 0; k < n; ++k)
-                if (waitsFor[p][k]) waitsFor[i][k] = true;
+            waitsFor[task][dependency] = true;
+            for (std::size_t other = 0; other < numberOfTasks; ++other)
+            {
+                if (waitsFor[dependency][other])
+                {
+                    waitsFor[task][other] = true;
+                }
+            }
         }
-        for (const int p : all[i])
+
+        for (const int dependency : dependencies[task])
         {
-            const bool indirect = std::any_of(all[i].begin(), all[i].end(), [&](int q) { return q != p && waitsFor[q][p]; });
-            if (!indirect) direct[i].push_back(p);
+            bool isIndirect = false;
+            for (const int otherDependency : dependencies[task])
+            {
+                isIndirect = isIndirect || (otherDependency != dependency && waitsFor[otherDependency][dependency]);
+            }
+
+            if (!isIndirect)
+            {
+                direct[task].push_back(dependency);
+            }
         }
     }
+
     return direct;
 }
 
 }  // namespace
 
+
 sofa::type::vector<sofa::type::vector<int>> dependenciesOf(const Plan& plan, const CompileOptions& options)
 {
     const Accesses accesses(plan, options);
 
-    // per resource: the last instruction which wrote it, and the instructions which read it since
+    // For each resource: the last task which wrote it, and the tasks which read it since
     struct History
     {
-        int writer { -1 };
-        sofa::type::vector<int> readers;
+        int lastWriter { -1 };
+        sofa::type::vector<int> readersSinceTheLastWrite;
     };
-    std::map<Resource, History> history;
+    std::map<std::string, History> historyOf;
 
-    sofa::type::vector<std::set<int>> all(plan.instructions.size());
-    for (std::size_t n = 0; n < plan.instructions.size(); ++n)
+    sofa::type::vector<std::set<int>> dependencies(plan.tasks.size());
+
+    for (std::size_t index = 0; index < plan.tasks.size(); ++index)
     {
-        const int i = static_cast<int>(n);
-        const auto list = accesses.of(plan.instructions[n]);
-        for (const auto& [resource, write] : list)
+        const int task = static_cast<int>(index);
+        const auto accessesOfTheTask = accesses.of(plan.tasks[index]);
+
+        // the task waits for the last write of what it uses, and, if it writes, for the reads of the old value
+        for (const auto& [resource, isWrite] : accessesOfTheTask)
         {
-            const auto& h = history[resource];
-            if (h.writer >= 0) all[n].insert(h.writer);                 // after the last write
-            if (write) all[n].insert(h.readers.begin(), h.readers.end()); // after the reads of the old value
+            const History& history = historyOf[resource];
+            if (history.lastWriter >= 0)
+            {
+                dependencies[index].insert(history.lastWriter);
+            }
+            if (isWrite)
+            {
+                dependencies[index].insert(history.readersSinceTheLastWrite.begin(), history.readersSinceTheLastWrite.end());
+            }
         }
-        // reads first, then writes: a write replaces the history of the resource
-        for (const auto& [resource, write] : list)
-            if (!write) history[resource].readers.push_back(i);
-        for (const auto& [resource, write] : list)
-            if (write) history[resource] = { i, {} };
-        all[n].erase(i);
+
+        // the reads first, then the writes: a write starts a new history of the resource
+        for (const auto& [resource, isWrite] : accessesOfTheTask)
+        {
+            if (!isWrite)
+            {
+                historyOf[resource].readersSinceTheLastWrite.push_back(task);
+            }
+        }
+        for (const auto& [resource, isWrite] : accessesOfTheTask)
+        {
+            if (isWrite)
+            {
+                historyOf[resource] = { task, {} };
+            }
+        }
+
+        dependencies[index].erase(task);
     }
-    return withoutIndirect(all);
+
+    return withoutIndirectDependencies(dependencies);
 }
 
 }  // namespace sofa::simulation::expression

@@ -175,6 +175,52 @@ protected:
     }
 };
 
+/// The position of the first task with this action, calling this component (any task if the name is empty).
+int positionOfTask(const expr::Plan& plan, expr::Task::Action action, const std::string& componentName = "")
+{
+    for (std::size_t position = 0; position < plan.tasks.size(); ++position)
+    {
+        const expr::Task& task = plan.tasks[position];
+        if (task.action != action)
+        {
+            continue;
+        }
+
+        const core::objectmodel::Base* component = nullptr;
+        if (task.node && task.node->mapping)
+        {
+            component = task.node->mapping;
+        }
+        else if (task.node && task.node->scalarFunction)
+        {
+            component = task.node->scalarFunction;
+        }
+        else if (task.node && task.node->metric)
+        {
+            component = task.node->metric;
+        }
+
+        if (componentName.empty() || (component && component->getName() == componentName))
+        {
+            return static_cast<int>(position);
+        }
+    }
+    return -1;
+}
+
+/// Does the task wait for the other one, directly or through other tasks?
+bool waitsFor(const expr::Plan& plan, int task, int other)
+{
+    for (const int dependency : plan.dependencies[task])
+    {
+        if (dependency == other || waitsFor(plan, dependency, other))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 TEST_F(ExpressionTest, GradientAndHessianOfComposite)
 {
     expr::Context ctx(mappingGraph);
@@ -200,11 +246,11 @@ TEST_F(ExpressionTest, GradientAndHessianOfComposite)
     EXPECT_NEAR(readX(core::vec_id::read_access::force), expectedH, 1e-12);
 
     // a second application reuses the linearization
-    const auto callsBefore = program.nbComponentCalls();
+    const auto callsBefore = program.numberOfComponentCalls();
     writeX(core::vec_id::write_access::dx, 2.0);
     program.apply(H, core::vec_id::write_access::dx, core::vec_id::write_access::force);
     EXPECT_NEAR(readX(core::vec_id::read_access::force), 2 * expectedH, 1e-12);
-    EXPECT_EQ(program.nbComponentCalls() - callsBefore, 5u); // applyJ, addDForce x2, applyJT, applyDJT
+    EXPECT_EQ(program.numberOfComponentCalls() - callsBefore, 5u); // applyJ, addDForce x2, applyJT, applyDJT
 }
 
 TEST_F(ExpressionTest, DerivativeWithRespectToRate)
@@ -276,38 +322,38 @@ TEST_F(ExpressionTest, PlanThroughAMapping)
     const auto H = expr::grad(expr::grad(ctx.potential(x), x), x);
 
     expr::Program program(ctx);
-    // the three terms of H v add their value directly into f. psi1 is linearized by addForce
-    // (12.) before addDForce (16.), although only the derivative of its gradient is used.
-    EXPECT_EQ(expr::toString(program.plan({ expr::assign(f, H(v)) })),
-        "f <- J_phi(x)^T hess psi2(y) v_y + dJ_phi(x)^T[grad psi2(y)] v + hess psi1(x) v\n"
-        "  where\n"
-        "    y   = phi(x)\n"
-        "    v_y = J_phi(x) v\n"
-        "    1. phi.apply(out: y, in: x)\n"
-        "    2. resetVec(zero_y)\n"
-        "    3. resetVec(g_psi2)\n"
-        "    4. psi2.addForce(f: g_psi2, x: y, v: zero_y)\n"
-        "    5. vOp(g_psi2 = -g_psi2)\n"
-        "    6. phi.applyJ(out: v_y, in: v)\n"
-        "    7. resetVec(c1)\n"
-        "    8. psi2.addDForce(df: c1, dx: v_y, x: y, v: zero_y, kFactor: -1, bFactor: 0)\n"
-        "    9. phi.updateK(childForce: g_psi2)\n"
-        "   10. resetVec(g_psi1)\n"
-        "   11. resetVec(zero_x)\n"
-        "   12. psi1.addForce(f: g_psi1, x: x, v: zero_x)\n"
-        "   13. resetVec(f)\n"
-        "   14. phi.applyJT(out: f, in: c1)\n"
-        "   15. phi.applyDJT(out: f, childForce: g_psi2, dx: v, kFactor: 1)\n"
-        "   16. psi1.addDForce(df: f, dx: v, x: x, v: zero_x, kFactor: -1, bFactor: 0)\n"
-        "  where\n"
-        "    y      = phi(x)\n"
-        "    zero_y = 0\n"
-        "    g_psi2 = grad psi2(y)\n"
-        "    v_y    = J_phi(x) v\n"
-        "    c1     = hess psi2(y) v_y\n"
-        "    g_psi1 = grad psi1(x)\n"
-        "    zero_x = 0\n"
-        "  16 instructions, 9 component calls, 6 temporary vectors (x: 2, y: 4)\n");
+    const auto& plan = program.plan({ expr::assign(f, H(v)) });
+    const int vectorOfF = plan.tasks.back().output;
+
+    // H v = J^T hess psi2(y) J v + dJ^T[grad psi2(y)] v + hess psi1(x) v: the three terms add
+    // their value directly into f
+    const int pullback = positionOfTask(plan, expr::Task::Action::ApplyJT, "phi");
+    const int geometricStiffness = positionOfTask(plan, expr::Task::Action::ApplyDJT, "phi");
+    const int stiffnessOfPsi1 = positionOfTask(plan, expr::Task::Action::AddDForce, "psi1");
+    ASSERT_GE(pullback, 0);
+    ASSERT_GE(geometricStiffness, 0);
+    ASSERT_GE(stiffnessOfPsi1, 0);
+    EXPECT_EQ(plan.tasks[pullback].output, vectorOfF);
+    EXPECT_EQ(plan.tasks[geometricStiffness].output, vectorOfF);
+    EXPECT_EQ(plan.tasks[stiffnessOfPsi1].output, vectorOfF);
+
+    // psi1 is prepared by addForce before addDForce, although only the derivative of its gradient is used
+    const int forceOfPsi1 = positionOfTask(plan, expr::Task::Action::AddForce, "psi1");
+    ASSERT_GE(forceOfPsi1, 0);
+    EXPECT_LT(forceOfPsi1, stiffnessOfPsi1);
+
+    // the geometric stiffness of phi is prepared by updateK, with the gradient of psi2
+    const int updateK = positionOfTask(plan, expr::Task::Action::UpdateK, "phi");
+    ASSERT_GE(updateK, 0);
+    EXPECT_LT(updateK, geometricStiffness);
+
+    // apply, applyJ, updateK, applyJT, applyDJT of phi; addForce, addDForce of psi1 and psi2
+    std::size_t numberOfComponentCalls = 0;
+    for (const auto& task : plan.tasks)
+    {
+        numberOfComponentCalls += task.callsAComponent() ? 1 : 0;
+    }
+    EXPECT_EQ(numberOfComponentCalls, 9u);
 }
 
 TEST_F(ExpressionTest, TasksThroughAMapping)
@@ -320,73 +366,53 @@ TEST_F(ExpressionTest, TasksThroughAMapping)
 
     expr::Program program(ctx);
     const auto& plan = program.plan({ expr::assign(f, H(v)) });
-    EXPECT_EQ(expr::tasksToString(plan),
-        "f <- J_phi(x)^T hess psi2(y) v_y + dJ_phi(x)^T[grad psi2(y)] v + hess psi1(x) v\n"
-        "  where\n"
-        "    y   = phi(x)\n"
-        "    v_y = J_phi(x) v\n"
-        "    1. phi.apply(out: y, in: x)\n"
-        "    2. resetVec(zero_y)\n"
-        "    3. resetVec(g_psi2)\n"
-        "    4. psi2.addForce(f: g_psi2, x: y, v: zero_y)                                   after 1, 2, 3\n"
-        "    5. vOp(g_psi2 = -g_psi2)                                                       after 4\n"
-        "    6. phi.applyJ(out: v_y, in: v)                                                 after 1\n"
-        "    7. resetVec(c1)\n"
-        "    8. psi2.addDForce(df: c1, dx: v_y, x: y, v: zero_y, kFactor: -1, bFactor: 0)   after 4, 6, 7\n"
-        "    9. phi.updateK(childForce: g_psi2)                                             after 5, 6\n"
-        "   10. resetVec(g_psi1)\n"
-        "   11. resetVec(zero_x)\n"
-        "   12. psi1.addForce(f: g_psi1, x: x, v: zero_x)                                   after 10, 11\n"
-        "   13. resetVec(f)\n"
-        "   14. phi.applyJT(out: f, in: c1)                                                 after 8, 9, 13\n"
-        "   15. phi.applyDJT(out: f, childForce: g_psi2, dx: v, kFactor: 1)                 after 14\n"
-        "   16. psi1.addDForce(df: f, dx: v, x: x, v: zero_x, kFactor: -1, bFactor: 0)      after 12, 15\n"
-        "  16 tasks in 7 stages:\n"
-        "    stage 1: 1, 2, 3, 7, 10, 11, 13\n"
-        "    stage 2: 4, 6, 12\n"
-        "    stage 3: 5, 8\n"
-        "    stage 4: 9\n"
-        "    stage 5: 14\n"
-        "    stage 6: 15\n"
-        "    stage 7: 16\n");
-    EXPECT_EQ(expr::toDot(plan),
-        "digraph plan {\n"
-        "  node [shape=box, fontname=\"monospace\"];\n"
-        "  t1 [label=\"1. phi.apply(out: y, in: x)\", style=bold];\n"
-        "  t2 [label=\"2. resetVec(zero_y)\"];\n"
-        "  t3 [label=\"3. resetVec(g_psi2)\"];\n"
-        "  t4 [label=\"4. psi2.addForce(f: g_psi2, x: y, v: zero_y)\", style=bold];\n"
-        "  t5 [label=\"5. vOp(g_psi2 = -g_psi2)\"];\n"
-        "  t6 [label=\"6. phi.applyJ(out: v_y, in: v)\", style=bold];\n"
-        "  t7 [label=\"7. resetVec(c1)\"];\n"
-        "  t8 [label=\"8. psi2.addDForce(df: c1, dx: v_y, x: y, v: zero_y, kFactor: -1, bFactor: 0)\", style=bold];\n"
-        "  t9 [label=\"9. phi.updateK(childForce: g_psi2)\", style=bold];\n"
-        "  t10 [label=\"10. resetVec(g_psi1)\"];\n"
-        "  t11 [label=\"11. resetVec(zero_x)\"];\n"
-        "  t12 [label=\"12. psi1.addForce(f: g_psi1, x: x, v: zero_x)\", style=bold];\n"
-        "  t13 [label=\"13. resetVec(f)\"];\n"
-        "  t14 [label=\"14. phi.applyJT(out: f, in: c1)\", style=bold];\n"
-        "  t15 [label=\"15. phi.applyDJT(out: f, childForce: g_psi2, dx: v, kFactor: 1)\", style=bold];\n"
-        "  t16 [label=\"16. psi1.addDForce(df: f, dx: v, x: x, v: zero_x, kFactor: -1, bFactor: 0)\", style=bold];\n"
-        "  t1 -> t4;\n"
-        "  t2 -> t4;\n"
-        "  t3 -> t4;\n"
-        "  t4 -> t5;\n"
-        "  t1 -> t6;\n"
-        "  t4 -> t8;\n"
-        "  t6 -> t8;\n"
-        "  t7 -> t8;\n"
-        "  t5 -> t9;\n"
-        "  t6 -> t9;\n"
-        "  t10 -> t12;\n"
-        "  t11 -> t12;\n"
-        "  t8 -> t14;\n"
-        "  t9 -> t14;\n"
-        "  t13 -> t14;\n"
-        "  t14 -> t15;\n"
-        "  t12 -> t16;\n"
-        "  t15 -> t16;\n"
-        "}\n");
+
+    // psi1 (on X) and psi2 (on Y) are independent: their forces can be computed in parallel
+    const int forceOfPsi1 = positionOfTask(plan, expr::Task::Action::AddForce, "psi1");
+    const int forceOfPsi2 = positionOfTask(plan, expr::Task::Action::AddForce, "psi2");
+    ASSERT_GE(forceOfPsi1, 0);
+    ASSERT_GE(forceOfPsi2, 0);
+    EXPECT_FALSE(waitsFor(plan, forceOfPsi1, forceOfPsi2));
+    EXPECT_FALSE(waitsFor(plan, forceOfPsi2, forceOfPsi1));
+
+    // psi2 is called at y = phi(x): after apply
+    const int apply = positionOfTask(plan, expr::Task::Action::Apply, "phi");
+    ASSERT_GE(apply, 0);
+    EXPECT_TRUE(waitsFor(plan, forceOfPsi2, apply));
+
+    // the calls of phi keep their order: phi keeps data from one call to the next
+    const int updateK = positionOfTask(plan, expr::Task::Action::UpdateK, "phi");
+    const int geometricStiffness = positionOfTask(plan, expr::Task::Action::ApplyDJT, "phi");
+    EXPECT_TRUE(waitsFor(plan, geometricStiffness, updateK));
+
+    // the additions into f keep the order of the plan
+    const int pullback = positionOfTask(plan, expr::Task::Action::ApplyJT, "phi");
+    const int stiffnessOfPsi1 = positionOfTask(plan, expr::Task::Action::AddDForce, "psi1");
+    EXPECT_TRUE(waitsFor(plan, geometricStiffness, pullback));
+    EXPECT_TRUE(waitsFor(plan, stiffnessOfPsi1, geometricStiffness));
+
+    // only the direct dependencies are listed, and the graph has one edge per dependency
+    std::size_t numberOfDependencies = 0;
+    for (std::size_t task = 0; task < plan.tasks.size(); ++task)
+    {
+        for (const int dependency : plan.dependencies[task])
+        {
+            EXPECT_LT(dependency, static_cast<int>(task));
+            for (const int otherDependency : plan.dependencies[task])
+            {
+                EXPECT_FALSE(otherDependency != dependency && waitsFor(plan, otherDependency, dependency));
+            }
+            ++numberOfDependencies;
+        }
+    }
+    const std::string dot = expr::toDot(plan);
+    EXPECT_EQ(dot.rfind("digraph plan {", 0), 0u);
+    std::size_t numberOfEdges = 0;
+    for (std::size_t arrow = dot.find("->"); arrow != std::string::npos; arrow = dot.find("->", arrow + 2))
+    {
+        ++numberOfEdges;
+    }
+    EXPECT_EQ(numberOfEdges, numberOfDependencies);
 }
 
 TEST_F(ExpressionTest, VectorsAreAllocatedOnlyOnTheStatesOfTheirValue)

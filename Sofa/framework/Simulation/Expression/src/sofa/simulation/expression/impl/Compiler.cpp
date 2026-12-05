@@ -23,14 +23,9 @@
 #include <sofa/simulation/expression/impl/Dependencies.h>
 #include <sofa/simulation/expression/inspection/Formula.h>
 
-#include <sofa/core/BaseMapping.h>
-#include <sofa/core/behavior/BaseForceField.h>
-#include <sofa/core/behavior/BaseMass.h>
-
 #include <algorithm>
 #include <map>
 #include <memory>
-#include <set>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -41,796 +36,1349 @@ namespace sofa::simulation::expression
 namespace
 {
 
-using Kind = Instruction::Kind;
+using Action = Task::Action;
 
-/// Ops whose component method adds to its output vector.
-bool accumulates(Op op)
+/// A term of a sum: a node, and its coefficient in the sum.
+struct Term
 {
-    return op == Op::Pullback || op == Op::PullbackDerivative || op == Op::Gradient
-        || op == Op::GradientDerivative || op == Op::MetricProduct;
-}
-
-/// Can the component method of @p op add coef * (its value)?
-bool acceptsFactor(Op op, SReal coef)
-{
-    switch (op)
-    {
-        case Op::Gradient: return coef == 1 || coef == -1; // addForce adds -g (see emitCombination)
-        case Op::Pullback: return coef == 1;               // applyJT has no factor
-        default: return true;                              // kFactor, bFactor, factor of addMDx
-    }
-}
-
-/// The linearization a Map or a Gradient prepares (see Node::linearization).
-Linearization linearizationOf(const Node& n)
-{
-    if (n.op == Op::Map) return { n.mapping, 'J', &n };
-    return { n.scalarFunction, 'G', &n };
-}
-
-bool dependsOn(const Node* n, const Node* variable, std::unordered_map<const Node*, bool>& memo)
-{
-    if (n == variable) return true;
-    if (const auto it = memo.find(n); it != memo.end()) return it->second;
-    bool result = n->linearization && dependsOn(n->linearization.get(), variable, memo);
-    for (const auto& i : n->inputs) result = result || dependsOn(i.get(), variable, memo);
-    return memo[n] = result;
-}
-
-/// What the application of an operator reads from its linearization.
-struct OperatorParts
-{
-    sofa::type::vector<NodePtr> kept;           ///< values (not depending on the seed) read by the application
-    sofa::type::vector<NodePtr> linearizations; ///< Maps and Gradients prepared for the application
-    sofa::type::vector<const Node*> updateK;    ///< PullbackDerivatives: their mapping is prepared for their cotangent
+    const Node* node;
+    SReal coefficient;
 };
 
-std::unordered_set<const Node*> dependingOn(const NodePtr& root, const Node* seed)
+/**
+ * Is this node a sum, or a call of a component which adds to its output vector? Such a node, if
+ * it is used only once, has no vector of its own: it is added into the vector of its user.
+ */
+bool isAddedIntoAVector(const Node& node)
 {
-    std::unordered_set<const Node*> result { seed };
-    for (const Node* n : topologicalOrder({ root }, false))
+    if (!node.isField())
     {
-        for (const auto& i : n->inputs)
-            if (result.contains(i.get())) result.insert(n);
+        return false;
     }
+
+    switch (node.operation)
+    {
+        case Operation::Sum:
+        case Operation::Scale:
+        case Operation::Pullback:
+        case Operation::PullbackDerivative:
+        case Operation::Gradient:
+        case Operation::GradientDerivative:
+        case Operation::MetricProduct:
+            return true;
+
+        default:
+            return false;
+    }
+}
+
+/**
+ * Can the call of the component add the term with this coefficient, directly into the output?
+ * addForce adds the force -g, and applyJT adds J^T c, without a factor. The other calls take a
+ * factor.
+ */
+bool acceptsTheCoefficient(const Node& term, SReal coefficient)
+{
+    switch (term.operation)
+    {
+        case Operation::Gradient:
+            return coefficient == -1;
+
+        case Operation::Pullback:
+            return coefficient == 1;
+
+        default:
+            return true;
+    }
+}
+
+/// The component which keeps data computed at the node: the mapping of a Map, the force field of a Gradient.
+const void* componentPreparedBy(const Node& node)
+{
+    if (node.operation == Operation::Map)
+    {
+        return node.mapping;
+    }
+    return node.scalarFunction;
+}
+
+/// The variables the value of the node depends on (through its inputs and its linearization).
+sofa::type::vector<const Node*> variablesOf(const Node& node)
+{
+    const NodePtr withoutOwnership(NodePtr(), &node);
+
+    sofa::type::vector<const Node*> variables;
+    for (const Node* used : topologicalOrder({ withoutOwnership }, true))
+    {
+        if (used->operation == Operation::Variable)
+        {
+            variables.push_back(used);
+        }
+    }
+    return variables;
+}
+
+/// The nodes of the expression which depend on the variable, and the variable itself.
+std::unordered_set<const Node*> nodesDependingOn(const NodePtr& expression, const Node* variable)
+{
+    std::unordered_set<const Node*> result { variable };
+
+    for (const Node* node : topologicalOrder({ expression }, false))
+    {
+        for (const auto& input : node->inputs)
+        {
+            if (result.contains(input.get()))
+            {
+                result.insert(node);
+            }
+        }
+    }
+
     return result;
 }
 
-OperatorParts partsOf(const Statement& linearize)
+/// Does the value of the node depend on one of the variables (through its inputs or its linearization)?
+bool dependsOnOneOf(const Node& node, const sofa::type::vector<const Node*>& variables,
+                    std::unordered_map<const Node*, bool>& alreadyKnown)
 {
-    const auto applied = dependingOn(linearize.value, linearize.target.get());
-    OperatorParts parts;
-    const auto addOnce = [](auto& list, const auto& item)
+    if (std::find(variables.begin(), variables.end(), &node) != variables.end())
     {
-        if (std::find(list.begin(), list.end(), item) == list.end()) list.push_back(item);
-    };
-    for (const Node* n : topologicalOrder({ linearize.value }, false))
-    {
-        if (!applied.contains(n) || n == linearize.target.get()) continue;
-        for (const auto& i : n->inputs)
-        {
-            if (!applied.contains(i.get()) && i->op != Op::Variable) addOnce(parts.kept, i);
-        }
-        if (n->linearization) addOnce(parts.linearizations, n->linearization);
-        if (n->op == Op::PullbackDerivative) addOnce(parts.updateK, n);
+        return true;
     }
-    return parts;
+
+    const auto known = alreadyKnown.find(&node);
+    if (known != alreadyKnown.end())
+    {
+        return known->second;
+    }
+
+    bool result = node.linearization && dependsOnOneOf(*node.linearization, variables, alreadyKnown);
+    for (const auto& input : node.inputs)
+    {
+        result = result || dependsOnOneOf(*input, variables, alreadyKnown);
+    }
+
+    alreadyKnown[&node] = result;
+    return result;
 }
 
-/// A term of a linear combination: coef * node.
-struct Term
-{
-    SReal coef;
-    NodePtr node;
-};
+
+/*****************************************************************************************
+ * The compiler: from the statements to the tasks
+ *****************************************************************************************/
 
 class Compiler
 {
 public:
-    Compiler(const Statements& statements, const CompileOptions& options)
-        : m_options(options)
-    {
-        m_plan.statements = statements;
-        if (options.appliedSeed)
-        {
-            for (const auto& s : statements)
-                for (const Node* n : dependingOn(s.value, options.appliedSeed)) m_applied.insert(n);
-        }
-        countUses();
-        // the values computed in the vector of another one have no name
-        m_names = std::make_unique<FormulaWriter>(rootsOf(statements), FormulaWriter::Naming::All,
-                                                  [this](const Node* n) { return isAbsorbed(n); });
-        for (const auto& s : statements)
-        {
-            describe(s);
-            compileStatement(s);
-        }
-        repeatLinearizations();
-        removeCopies();
-        allocate();
-    }
+    Compiler(const Statements& statements, const CompileOptions& options);
 
-    Plan result() { return std::move(m_plan); }
+    Plan takePlan() { return std::move(m_plan); }
 
 private:
-    static sofa::type::vector<NodePtr> rootsOf(const Statements& statements)
+    // The translation of the statements
+    void translateAssignment(const Statement& assignment);
+    void translateEvaluation(const Statement& evaluation);
+    void translateLinearization(const Statement& linearization);
+
+    // The translation of the nodes: the heart of the compiler
+    int valueOf(const Node& node, int destination = -1);
+    void computeSumInto(const Node& sum, int output);
+    void computeTheInputsOf(const Node& call);
+    void addComponentCallInto(const Node& call, int output, SReal coefficient);
+    int scalarValueOf(const Node& node);
+    void addScalarInto(const Node& node, int output, SReal coefficient);
+
+    // The data the components keep from one call to the next
+    void prepareComponent(const Node& mapOrGradient);
+    void prepareGeometricStiffness(const Node& pullbackDerivative);
+
+    // The vectors
+    int newVector(const Node& node, Vector::Storage storage, const std::string& suffix = "");
+    int newScalar(const Node& node);
+    int vectorOfVariable(const Node& variable);
+    int joinOf(const Node& join);
+    int importedValueOf(const Node& node);
+    void keepTheValueOf(const Node& node);
+
+    // Helpers
+    void addTask(const Task& task) { m_plan.tasks.push_back(task); }
+    void collectTerms(const Node& node, SReal coefficient, bool expand, sofa::type::vector<Term>& terms) const;
+    bool hasNoVectorOfItsOwn(const Node& node) const;
+    bool isImported(const Node& node) const;
+    bool shareTheirVector(const Node& variable, const Node& otherVariable) const;
+    bool isStoredIn(int vector, int variableVector) const;
+    bool readsTheVectorOf(const NodePtr& value, const Node& variable) const;
+    void forgetTheValuesDependingOn(const Node& variable);
+    void countUses();
+    std::string describe(const Statement& statement) const;
+    std::string nameOf(const Node& node) const;
+    void recordTheComponentStatesAtTheEnd();
+
+    const CompileOptions m_options;
+    Plan m_plan;
+
+    /// For the printouts: the names of the nodes which have a vector.
+    std::unique_ptr<FormulaWriter> m_names;
+
+    /// How many nodes (or statements) use the value of each node.
+    std::unordered_map<const Node*, int> m_numberOfUses;
+
+    /// The sums, and the calls of components adding to their output, used only once, by a sum, a
+    /// scale or a projection: they are added into the vector of their user (see countUses).
+    std::unordered_set<const Node*> m_addedIntoTheirUser;
+
+    /// The vector (or the scalar) holding the value of each node computed so far.
+    std::unordered_map<const Node*, int> m_computedValues;
+
+    /// The node each component is prepared for (see prepareComponent). nullptr: no longer valid.
+    std::map<const void*, const Node*> m_componentPreparedFor;
+
+    /// The cotangent each mapping has its geometric stiffness prepared for. nullptr: no longer valid.
+    std::map<const void*, const Node*> m_geometricStiffnessPreparedFor;
+
+    /// When the plan applies an operator: the nodes depending on its seed (the others are imported).
+    std::unordered_set<const Node*> m_nodesDependingOnTheSeed;
+};
+
+
+Compiler::Compiler(const Statements& statements, const CompileOptions& options)
+    : m_options(options)
+{
+    m_plan.statements = statements;
+
+    if (options.appliedSeed)
     {
-        sofa::type::vector<NodePtr> roots;
-        for (const auto& s : statements) roots.push_back(s.value);
-        return roots;
-    }
-
-    /*********************************************************************************
-     * Analysis
-     *********************************************************************************/
-
-    /// Counts the uses of each value in the plan, and finds the linearizations.
-    void countUses()
-    {
-        std::unordered_set<const Node*> visited;
-        std::function<void(const Node*)> visit = [&](const Node* n)
+        for (const auto& statement : statements)
         {
-            if (!visited.insert(n).second || isImported(n)) return;
-            for (const auto& i : n->inputs)
+            for (const Node* node : nodesDependingOn(statement.value, options.appliedSeed))
             {
-                ++m_uses[i.get()];
-                m_user[i.get()] = n;
-                visit(i.get());
+                m_nodesDependingOnTheSeed.insert(node);
             }
-            if (n->linearization) visit(n->linearization.get());
-        };
-        const auto usedByStatement = [&](const NodePtr& n)
-        {
-            ++m_uses[n.get()];
-            m_user[n.get()] = nullptr;
-            visit(n.get());
-        };
-
-        for (const auto& s : m_plan.statements)
-        {
-            if (s.kind != Statement::Kind::Linearize)
-            {
-                usedByStatement(s.value);
-                continue;
-            }
-            const auto parts = partsOf(s);
-            for (const auto& k : parts.kept) usedByStatement(k);
-            for (const auto& l : parts.linearizations) visit(l.get());
         }
     }
 
-    /// When an operator is applied, what does not depend on its seed comes from its linearization.
-    bool isImported(const Node* n) const
+    countUses();
+
+    // The vectors are named for the printouts. The nodes added into the vector of another node have no name.
+    sofa::type::vector<NodePtr> values;
+    for (const auto& statement : statements)
     {
-        return m_options.appliedSeed && n->op != Op::Variable && !m_applied.contains(n);
+        values.push_back(statement.value);
     }
+    m_names = std::make_unique<FormulaWriter>(values, FormulaWriter::Naming::All,
+                                              [this](const Node* node) { return hasNoVectorOfItsOwn(*node); });
 
-    /// Is @p n computed by the only node using it, in the vector of that node? This is the case of
-    /// the terms of a linear combination (see emitCombination), of the scaled tangent of a
-    /// retraction (x (+) a t is computed in one vOp), and of the field a projection projects in place.
-    bool isAbsorbed(const Node* n) const
+    for (const auto& statement : m_plan.statements)
     {
-        const auto uses = m_uses.find(n);
-        if (uses == m_uses.end() || uses->second != 1 || !n->isField() || isImported(n)) return false;
-        const Node* user = m_user.at(n);
-        if (!user) return false; // used by a statement
-        const bool combination = n->op == Op::Sum || n->op == Op::Scale || accumulates(n->op);
-        if (user->op == Op::Sum || user->op == Op::Scale || user->op == Op::Project) return combination;
-        return user->op == Op::Retract && n->op == Op::Scale && user->inputs[1].get() == n;
-    }
+        m_plan.descriptions.push_back(describe(statement));
 
-    /*********************************************************************************
-     * Emission: from nodes to instructions
-     *********************************************************************************/
-
-    void describe(const Statement& s)
-    {
-        FormulaWriter writer({ s.value }, FormulaWriter::Naming::Shared);
-        std::string text;
-        switch (s.kind)
+        switch (statement.kind)
         {
             case Statement::Kind::Assign:
-                text = writer.print(*s.value, FormulaWriter::variableName(*s.target), " <- ");
-                break;
-            case Statement::Kind::Evaluate:
-                text = writer.print(*s.value, nameOf(*s.value));
-                break;
-            case Statement::Kind::Linearize:
-                text = "linearize " + writer.print(*s.value, "(" + FormulaWriter::variableName(*s.target) + ")", " -> ");
-                break;
-        }
-        m_plan.descriptions.push_back(text);
-    }
-
-    void compileStatement(const Statement& s)
-    {
-        switch (s.kind)
-        {
-            case Statement::Kind::Evaluate:
-                m_plan.results.push_back({ s.value.get(), emit(s.value) });
+                translateAssignment(statement);
                 break;
 
-            case Statement::Kind::Assign:
-            {
-                const int target = variable(*s.target);
-                const int value = emit(s.value);
-                if (value != target) push({ Kind::VOp, s.target.get(), target, value });
-                // points and tangents of the scene are pushed to the mapped states
-                const bool propagate = s.target->space != Space::Cotangent && m_options.isSceneVariable
-                                    && m_options.isSceneVariable(s.target.get());
-                push({ propagate ? Kind::Propagate : Kind::Written, s.target.get(), target });
-                forget(s.target.get());
+            case Statement::Kind::Evaluate:
+                translateEvaluation(statement);
                 break;
-            }
 
             case Statement::Kind::Linearize:
-            {
-                const auto parts = partsOf(s);
-                for (const auto& l : parts.linearizations)
-                {
-                    prepare(l);
-                    m_neededAtEnd.push_back(linearizationOf(*l));
-                }
-                for (const Node* p : parts.updateK)
-                {
-                    prepareK(*p);
-                    m_neededAtEnd.push_back({ p->mapping, 'K', p->inputs[1].get() });
-                }
-                for (const auto& k : parts.kept)
-                {
-                    const int v = emit(k);
-                    keep(v);
-                    m_plan.exports.push_back({ k.get(), v });
-                }
+                translateLinearization(statement);
                 break;
-            }
         }
     }
 
-    /// The vector (or the scalar) holding the value of @p n, after the instructions computing it.
-    int emit(const NodePtr& n)
+    // The operators linearized by the plan must still be linearized at its end, even if a later
+    // statement called their components at another point.
+    for (const auto& statement : m_plan.statements)
     {
-        if (n->op == Op::Variable) return variable(*n);
-        if (const auto it = m_value.find(n.get()); it != m_value.end()) return it->second;
-        if (isImported(n.get())) return m_value[n.get()] = newVector(*n, Vector::Kind::Imported);
-
-        const auto in = [&](std::size_t i) { return emit(n->inputs[i]); };
-        int out = -1;
-        switch (n->op)
+        if (statement.kind == Statement::Kind::Linearize)
         {
-            case Op::Variable:
-                break;
-            case Op::Zero:
-                out = newVector(*n);
-                push({ Kind::Clear, n.get(), out });
-                break;
-            case Op::Constant:
-                out = newScalar(*n);
-                push({ Kind::SetScalar, n.get(), out, -1, -1, -1, n->factor });
-                break;
-            case Op::Join:
-                out = join(*n);
-                break;
-            case Op::Sum:
-            case Op::Scale:
-                out = n->isField() ? emitCombination(n) : emitScalarCombination(n);
-                break;
-            case Op::Retract:
-            {
-                const NodePtr& t = n->inputs[1];
-                const bool scaled = isAbsorbed(t.get()); // x (+) a t
-                const int x = in(0);
-                const int tv = emit(scaled ? t->inputs[0] : t);
-                out = newVector(*n);
-                push({ Kind::VOp, n.get(), out, x, tv, -1, scaled ? t->factor : 1 });
-                break;
-            }
-            case Op::Project:
-            {
-                const NodePtr& u = n->inputs[0];
-                if (isAbsorbed(u.get()))
-                {
-                    out = emitCombination(u, n.get()); // projected in place
-                }
-                else
-                {
-                    const int uv = emit(u);
-                    out = newVector(*n);
-                    push({ Kind::VOp, n.get(), out, uv });
-                }
-                push({ Kind::Project, n.get(), out });
-                break;
-            }
-            case Op::SquaredNorm:
-            {
-                const int u = in(0);
-                out = newScalar(*n);
-                push({ Kind::SquaredNorm, n.get(), out, u });
-                break;
-            }
-            case Op::Dot:
-            {
-                const int c = in(0);
-                const int t = in(1);
-                out = newScalar(*n);
-                push({ Kind::Dot, n.get(), out, c, t });
-                break;
-            }
-            case Op::Map:
-            {
-                const int x = in(0);
-                out = newVector(*n);
-                Instruction i { Kind::Apply, n.get(), out, x };
-                i.prepares = linearizationOf(*n);
-                push(i);
-                break;
-            }
-            case Op::Pushforward:
-            {
-                prepare(n->linearization);
-                const int t = in(1);
-                out = newVector(*n);
-                Instruction i { Kind::ApplyJ, n.get(), out, t };
-                i.needs.assign({ linearizationOf(*n->linearization) });
-                push(i);
-                break;
-            }
-            case Op::Value:
-            {
-                const int y = in(0);
-                out = newScalar(*n);
-                push({ Kind::Energy, n.get(), out, y });
-                break;
-            }
-            case Op::Pullback:
-            case Op::PullbackDerivative:
-            case Op::Gradient:
-            case Op::GradientDerivative:
-            case Op::MetricProduct:
-                out = emitCombination(n);
-                break;
-        }
-        m_value[n.get()] = out;
-        return out;
-    }
-
-    /// Terms of the linear combination @p n: the sums and scales it absorbs are flattened.
-    void collect(const NodePtr& n, SReal coef, sofa::type::vector<Term>& terms, bool isRoot) const
-    {
-        if ((isRoot || isAbsorbed(n.get())) && (n->op == Op::Sum || n->op == Op::Scale))
-        {
-            const SReal factor = n->op == Op::Scale ? n->factor : 1;
-            for (const auto& i : n->inputs) collect(i, coef * factor, terms, false);
-        }
-        else if (!n->isZero())
-        {
-            terms.push_back({ coef, n });
+            translateLinearization(statement);
         }
     }
 
-    /**
-     * A sum, a scale, or a call of a component adding to its output, alone: out = sum coef_i t_i.
-     * The terms whose component adds to its output are called with out as output (out += t_i).
-     * The other terms are computed first, and added with vOp.
-     * @param owner the node whose vector is out (by default, n)
-     */
-    int emitCombination(const NodePtr& n, const Node* owner = nullptr)
+    recordTheComponentStatesAtTheEnd();
+}
+
+
+/*****************************************************************************************
+ * The translation of the statements
+ *****************************************************************************************/
+
+void Compiler::translateAssignment(const Statement& assignment)
+{
+    const Node& variable = *assignment.target;
+    const Node& value = *assignment.value;
+    const int target = vectorOfVariable(variable);
+
+    // The value is computed directly in the vector of the variable, unless it reads this vector
+    // (e.g. x <- x (+) dx): it is then computed in another vector, and copied.
+    const bool canBeComputedInPlace = value.states == variable.states && !readsTheVectorOf(assignment.value, variable);
+    const int computed = valueOf(value, canBeComputedInPlace ? target : -1);
+    if (computed != target)
     {
-        sofa::type::vector<Term> terms;
-        collect(n, 1, terms, true);
-        const auto isCalled = [&](const Term& t)
-        {
-            return (t.node == n || isAbsorbed(t.node.get())) && accumulates(t.node->op)
-                && acceptsFactor(t.node->op, t.coef)
-                && !m_value.contains(t.node.get()); // e.g. a gradient already computed for a linearization
-        };
+        addTask({ Action::CombineVectors, &variable, target, { computed, -1 } });
+    }
 
-        sofa::type::vector<std::pair<SReal, int>> computed;
-        for (const auto& t : terms)
+    // The positions and the velocities of the scene are pushed to the mapped states
+    const bool isInTheScene = m_options.isSceneVariable && m_options.isSceneVariable(&variable);
+    if (isInTheScene && variable.space != Space::Cotangent)
+    {
+        addTask({ Action::PropagateToMappedStates, &variable, target });
+    }
+
+    forgetTheValuesDependingOn(variable);
+    if (computed == target)
+    {
+        m_computedValues[&value] = target;
+    }
+}
+
+void Compiler::translateEvaluation(const Statement& evaluation)
+{
+    const Node& scalar = *evaluation.value;
+    m_plan.evaluatedScalars.push_back({ &scalar, valueOf(scalar) });
+}
+
+/**
+ * Linearizing an operator prepares what its application needs, so that applying it calls only the
+ * methods depending on its seed (e.g. addDForce, applyJ), and not the ones preparing them (addForce,
+ * apply):
+ * - the data of the components: Jacobians, stiffnesses, geometric stiffnesses;
+ * - the values which do not depend on the seed: they are kept in vectors read by the application.
+ */
+void Compiler::translateLinearization(const Statement& linearization)
+{
+    const Node* seed = linearization.target.get();
+    const auto dependingOnTheSeed = nodesDependingOn(linearization.value, seed);
+
+    for (const Node* node : topologicalOrder({ linearization.value }, false))
+    {
+        if (node == seed || !dependingOnTheSeed.contains(node))
         {
-            if (!isCalled(t)) computed.push_back({ t.coef, emit(t.node) });
+            continue;
         }
 
-        const int out = newVector(owner ? *owner : *n);
-        sofa::type::vector<std::pair<Term, Instruction>> calls;
-        for (const auto& t : terms)
+        for (const auto& input : node->inputs)
         {
-            if (isCalled(t)) calls.push_back({ t, callOf(t, out) });
-        }
-        if (!calls.empty() || terms.empty()) push({ Kind::Clear, n.get(), out });
-
-        // addForce adds -g: the gradients with +1 are added first, then out is negated
-        const auto isGradient = [](const Term& t, SReal coef) { return t.node->op == Op::Gradient && t.coef == coef; };
-        bool negate = false;
-        for (const auto& [t, call] : calls)
-        {
-            if (isGradient(t, 1)) push(call);
-            negate = negate || isGradient(t, 1);
-        }
-        if (negate) push({ Kind::VOp, n.get(), out, -1, out, -1, -1 });
-        for (const auto& [t, call] : calls)
-        {
-            if (!isGradient(t, 1)) push(call);
-        }
-
-        for (std::size_t k = 0; k < computed.size(); ++k)
-        {
-            const auto [coef, v] = computed[k];
-            if (!calls.empty() || k > 0)
+            if (!dependingOnTheSeed.contains(input.get()))
             {
-                push({ Kind::VOp, n.get(), out, out, v, -1, coef });            // out += coef v
+                keepTheValueOf(*input);
             }
-            else if (computed.size() > 1 && coef == 1)
+        }
+
+        if (node->linearization)
+        {
+            prepareComponent(*node->linearization);
+        }
+
+        if (node->operation == Operation::PullbackDerivative)
+        {
+            prepareGeometricStiffness(*node);
+        }
+    }
+}
+
+
+/*****************************************************************************************
+ * The translation of the nodes
+ *
+ * Each node is either
+ * - computed into its own vector: valueOf;
+ * - or, if it is a sum or a call of a component adding to its output, and it is used only once,
+ *   added into the vector of its user: computeSumInto, then addComponentCallInto.
+ *****************************************************************************************/
+
+/**
+ * The vector (or the scalar) holding the value of the node, computed by new tasks if needed.
+ * @param destination the vector where to compute it, if possible (-1: a new vector)
+ */
+int Compiler::valueOf(const Node& node, int destination)
+{
+    if (node.operation == Operation::Variable)
+    {
+        return vectorOfVariable(node);
+    }
+
+    const auto computed = m_computedValues.find(&node);
+    if (computed != m_computedValues.end())
+    {
+        return computed->second;
+    }
+
+    if (isImported(node))
+    {
+        return importedValueOf(node);
+    }
+
+    if (!node.isField())
+    {
+        return scalarValueOf(node);
+    }
+
+    if (node.operation == Operation::Join)
+    {
+        return joinOf(node);
+    }
+
+    const int output = destination >= 0 ? destination : newVector(node, Vector::Storage::Temporary);
+
+    switch (node.operation)
+    {
+        case Operation::Zero:
+        {
+            addTask({ Action::SetToZero, &node, output });
+            break;
+        }
+
+        case Operation::Retract:
+        {
+            // x (+) a t is one operation on vectors: x + a t. The factor a of a scaled tangent,
+            // used only here, is taken by this operation.
+            const Node& tangent = *node.inputs[1];
+            const bool takeTheFactor = tangent.operation == Operation::Scale && hasNoVectorOfItsOwn(tangent);
+
+            const int point = valueOf(*node.inputs[0]);
+            const int tangentVector = valueOf(takeTheFactor ? *tangent.inputs[0] : tangent);
+            const SReal factor = takeTheFactor ? tangent.factor : 1;
+
+            addTask({ Action::CombineVectors, &node, output, { point, tangentVector }, factor });
+            break;
+        }
+
+        case Operation::Project:
+        {
+            // The projection is applied in place: on its input computed in the output vector (if
+            // it is a sum used only here), or on a copy of its input.
+            const Node& projected = *node.inputs[0];
+            if (hasNoVectorOfItsOwn(projected))
             {
-                const auto [coef2, v2] = computed[++k];
-                push({ Kind::VOp, n.get(), out, v, v2, -1, coef2 });            // out = v + coef2 v2
+                computeSumInto(projected, output);
             }
             else
             {
-                push({ Kind::VOp, n.get(), out, -1, v, -1, coef });             // out = coef v
+                const int copied = valueOf(projected);
+                addTask({ Action::CombineVectors, &node, output, { copied, -1 } });
             }
+
+            addTask({ Action::ProjectResponse, &node, output });
+            break;
         }
-        return out;
-    }
 
-    /// The call of the component of @p t, adding t.coef * (value of t.node) into @p out. Its
-    /// inputs, and the linearization of the component, are computed first.
-    Instruction callOf(const Term& t, int out)
-    {
-        const Node& n = *t.node;
-        if (n.linearization) prepare(n.linearization);
-        const auto in = [&](std::size_t i) { return emit(n.inputs[i]); };
-
-        Instruction i { Kind::Clear, &n, out };
-        switch (n.op)
+        case Operation::Map:
         {
-            case Op::Pullback:
-                i.kind = Kind::ApplyJT;
-                i.a = in(1);
-                i.needs.assign({ linearizationOf(*n.linearization) });
-                break;
-            case Op::PullbackDerivative:
-                prepareK(n);
-                i.kind = Kind::ApplyDJT;
-                i.a = in(1);
-                i.b = in(2);
-                i.factor = t.coef;
-                i.needs.assign({ linearizationOf(*n.linearization), { n.mapping, 'K', n.inputs[1].get() } });
-                break;
-            case Op::Gradient:
-                i.kind = Kind::AddForce;
-                i.a = in(0);
-                i.b = in(1);
-                i.prepares = linearizationOf(n);
-                break;
-            case Op::GradientDerivative:
-                // SOFA signs: addDForce adds kFactor df/dx + bFactor df/dv, with f = -g
-                i.kind = Kind::AddDForce;
-                i.a = in(0);
-                i.b = in(1);
-                i.c = in(2);
-                i.factor = -t.coef * n.factor;
-                i.factor2 = -t.coef * n.factor2;
-                i.needs.assign({ linearizationOf(*n.linearization) });
-                break;
-            case Op::MetricProduct:
-                // BaseMass has no point argument: the metric is the one of the current state
-                i.kind = Kind::AddMDx;
-                i.b = in(1);
-                i.factor = t.coef;
-                break;
-            default:
-                throw std::logic_error("expression: " + n.label() + " does not add to its output");
+            // y = phi(x). The mapping keeps its Jacobian at x.
+            const int point = valueOf(*node.inputs[0]);
+
+            addTask({ Action::Apply, &node, output, { point } });
+            m_componentPreparedFor[node.mapping] = &node;
+            break;
         }
-        return i;
-    }
 
-    int emitScalarCombination(const NodePtr& n)
-    {
-        sofa::type::vector<Term> terms;
-        collect(n, 1, terms, true);
-        SReal constant = 0;
-        sofa::type::vector<std::pair<SReal, int>> computed;
-        for (const auto& t : terms)
+        case Operation::Pushforward:
         {
-            if (t.node->op == Op::Constant) constant += t.coef * t.node->factor;
-            else computed.push_back({ t.coef, emit(t.node) });
+            // J t, with the Jacobian computed by apply
+            const int tangent = valueOf(*node.inputs[1]);
+            prepareComponent(*node.linearization);
+
+            addTask({ Action::ApplyJ, &node, output, { tangent } });
+            break;
         }
-        const int out = newScalar(*n);
-        push({ Kind::SetScalar, n.get(), out, -1, -1, -1, constant });
-        for (const auto& [coef, s] : computed) push({ Kind::AddScalar, n.get(), out, s, -1, -1, coef });
-        return out;
-    }
 
-    /// Makes the component of @p l (a Map or a Gradient) hold this linearization.
-    void prepare(const NodePtr& l)
-    {
-        if (m_prepared.contains(linearizationOf(*l)) || isImported(l.get())) return;
-        if (l->op == Op::Map || m_uses[l.get()] > 0)
+        default:
         {
-            emit(l); // its value is needed: the call computing it prepares the component
-            return;
+            // A sum, or a call of a component adding to its output
+            computeSumInto(node, output);
+            break;
         }
-        // only the call is needed, not the value
-        const int scratch = newVector(*l);
-        push({ Kind::Clear, l.get(), scratch });
-        Instruction i { Kind::AddForce, l.get(), scratch, emit(l->inputs[0]), emit(l->inputs[1]) };
-        i.prepares = linearizationOf(*l);
-        push(i);
     }
 
-    /// Makes the mapping of @p pullbackDerivative hold the linearization for its cotangent.
-    void prepareK(const Node& pullbackDerivative)
-    {
-        const NodePtr& c = pullbackDerivative.inputs[1];
-        const Linearization l { pullbackDerivative.mapping, 'K', c.get() };
-        if (m_prepared.contains(l) || isImported(c.get())) return;
-        Instruction i { Kind::UpdateK, &pullbackDerivative, -1, emit(c) };
-        i.prepares = l;
-        push(i);
-    }
+    m_computedValues[&node] = output;
+    return output;
+}
 
-    /// After an assignment: the values depending on the variable must be computed again.
-    void forget(const Node* variable)
+/**
+ * output = the value of the sum (or of the call of a component adding to its output).
+ *
+ * The calls of components used only by the sum add directly into the output; the other terms
+ * are computed in their own vector first, and added. A call which can add its term only with
+ * the opposite sign (e.g. addForce adds -g, while the sum has +g) is made first, and the output
+ * is negated before the other terms are added.
+ */
+void Compiler::computeSumInto(const Node& sum, int output)
+{
+    sofa::type::vector<Term> terms;
+    collectTerms(sum, 1, true, terms);
+
+    const auto isAComponentCall = [&](const Term& term) { return term.node == &sum || hasNoVectorOfItsOwn(*term.node); };
+
+    // 1. The inputs of the terms, computed before the output is written
+    for (const Term& term : terms)
     {
-        std::unordered_map<const Node*, bool> memo;
-        std::erase_if(m_value, [&](const auto& entry) { return dependsOn(entry.first, variable, memo); });
-        std::erase_if(m_prepared, [&](const Linearization& l) { return dependsOn(l.node, variable, memo); });
-        for (const auto& [node, v] : m_plan.exports)
+        if (isAComponentCall(term))
         {
-            if (dependsOn(node, variable, memo))
+            computeTheInputsOf(*term.node);
+        }
+        else
+        {
+            valueOf(*term.node);
+        }
+    }
+
+    // 2. The calls adding their term with the opposite sign, then the others
+    sofa::type::vector<Term> addedWithTheOppositeSign;
+    sofa::type::vector<Term> addedAfterwards;
+    for (const Term& term : terms)
+    {
+        const bool needsTheOppositeSign = isAComponentCall(term)
+                                          && !acceptsTheCoefficient(*term.node, term.coefficient)
+                                          && acceptsTheCoefficient(*term.node, -term.coefficient);
+        if (needsTheOppositeSign)
+        {
+            addedWithTheOppositeSign.push_back(term);
+        }
+        else
+        {
+            addedAfterwards.push_back(term);
+        }
+    }
+
+    // 3. The terms. The output is set to zero before the first call adding to it; a first term
+    //    which is a vector is copied into it instead.
+    bool outputHasAValue = false;
+
+    for (const Term& term : addedWithTheOppositeSign)
+    {
+        if (!outputHasAValue)
+        {
+            addTask({ Action::SetToZero, &sum, output });
+            outputHasAValue = true;
+        }
+        addComponentCallInto(*term.node, output, -term.coefficient);
+    }
+
+    if (!addedWithTheOppositeSign.empty())
+    {
+        addTask({ Action::CombineVectors, &sum, output, { -1, output }, -1 });
+    }
+
+    // A sum starting with two vectors, u + a w, is one operation on vectors
+    std::size_t firstTermLeft = 0;
+    const bool startsWithTwoVectors = !outputHasAValue
+                                      && addedAfterwards.size() >= 2
+                                      && !isAComponentCall(addedAfterwards[0])
+                                      && !isAComponentCall(addedAfterwards[1])
+                                      && addedAfterwards[0].coefficient == 1;
+    if (startsWithTwoVectors)
+    {
+        const int firstVector = valueOf(*addedAfterwards[0].node);
+        const int secondVector = valueOf(*addedAfterwards[1].node);
+        addTask({ Action::CombineVectors, &sum, output, { firstVector, secondVector }, addedAfterwards[1].coefficient });
+
+        outputHasAValue = true;
+        firstTermLeft = 2;
+    }
+
+    for (std::size_t position = firstTermLeft; position < addedAfterwards.size(); ++position)
+    {
+        const Term& term = addedAfterwards[position];
+        if (isAComponentCall(term))
+        {
+            if (!outputHasAValue)
             {
-                throw std::logic_error("expression: '" + variable->name + "' is assigned after the linearization of an "
-                                       "operator depending on it: linearize after the assignment");
+                addTask({ Action::SetToZero, &sum, output });
             }
+            addComponentCallInto(*term.node, output, term.coefficient);
+        }
+        else
+        {
+            const int value = valueOf(*term.node);
+            const int addedTo = outputHasAValue ? output : -1;
+            addTask({ Action::CombineVectors, term.node, output, { addedTo, value }, term.coefficient });
+        }
+        outputHasAValue = true;
+    }
+
+    if (!outputHasAValue)
+    {
+        addTask({ Action::SetToZero, &sum, output });
+    }
+}
+
+/// Computes what the call of a component reads: its input vectors, and the data the component prepares.
+void Compiler::computeTheInputsOf(const Node& call)
+{
+    for (std::size_t position = 0; position < call.inputs.size(); ++position)
+    {
+        // addMDx reads the mass of the current state: it does not need the point
+        const bool isUnusedPoint = call.operation == Operation::MetricProduct && position == 0;
+        if (!isUnusedPoint)
+        {
+            valueOf(*call.inputs[position]);
         }
     }
 
-    void push(const Instruction& i)
+    if (call.linearization)
     {
-        m_plan.instructions.push_back(i);
-        if (i.prepares.component) m_prepared.insert(i.prepares);
+        prepareComponent(*call.linearization);
     }
 
-    /*********************************************************************************
-     * Vectors
-     *********************************************************************************/
-
-    std::string nameOf(const Node& n)
+    if (call.operation == Operation::PullbackDerivative)
     {
-        if (n.op == Op::Variable) return FormulaWriter::variableName(n);
-        if (n.op == Op::Constant) return FormulaWriter::number(n.factor);
-        if (const auto* name = m_names->nameOf(&n)) return *name;
-        return "tmp";
+        prepareGeometricStiffness(call);
     }
+}
 
-    int newVector(const Node& n, Vector::Kind kind = Vector::Kind::Temporary)
+/// output += coefficient * (the value of a call of a component adding to its output)
+void Compiler::addComponentCallInto(const Node& call, int output, SReal coefficient)
+{
+    switch (call.operation)
     {
-        Vector v;
-        v.kind = kind;
-        v.point = n.space == Space::Point;
-        v.states = n.states;
-        v.name = nameOf(n);
-        v.definition = n.op == Op::Variable ? v.name : m_names->definition(n);
-        v.node = &n;
-        v.slots.assign(n.states.size(), -1);
-        m_plan.vectors.push_back(v);
-        return static_cast<int>(m_plan.vectors.size()) - 1;
-    }
-
-    int newScalar(const Node& n)
-    {
-        m_plan.scalarNames.push_back(nameOf(n));
-        return static_cast<int>(m_plan.nbScalars++);
-    }
-
-    int variable(const Node& n)
-    {
-        if (const auto it = m_variables.find(&n); it != m_variables.end()) return it->second;
-        return m_variables[&n] = newVector(n, Vector::Kind::Variable);
-    }
-
-    /// Fields on different states, seen as one field: no storage, one vector per state.
-    int join(const Node& n)
-    {
-        const int out = newVector(n, Vector::Kind::Join);
-        for (auto* state : n.states)
+        case Operation::Gradient:
         {
-            for (const auto& piece : n.inputs)
+            // addForce adds the force f = -g. With another coefficient than -1, the force is
+            // computed in a vector of its own, and then added with the right coefficient.
+            // The force field keeps its stiffness at this point.
+            const int point = valueOf(*call.inputs[0]);
+            const int rate = valueOf(*call.inputs[1]);
+
+            if (coefficient == -1)
             {
-                if (!std::binary_search(piece->states.begin(), piece->states.end(), state)) continue;
-                int v = emit(piece);
-                if (m_plan.vectors[v].kind == Vector::Kind::Join) // nested join: the vector of this state
-                {
-                    const auto& inner = m_plan.vectors[v];
-                    v = inner.pieces[std::lower_bound(inner.states.begin(), inner.states.end(), state) - inner.states.begin()];
-                }
-                m_plan.vectors[out].pieces.push_back(v);
+                addTask({ Action::AddForce, &call, output, { point, rate } });
             }
+            else
+            {
+                const int force = newVector(call, Vector::Storage::Temporary, "_force");
+                addTask({ Action::SetToZero, &call, force });
+                addTask({ Action::AddForce, &call, force, { point, rate } });
+                addTask({ Action::CombineVectors, &call, output, { output, force }, -coefficient });
+            }
+
+            m_componentPreparedFor[call.scalarFunction] = &call;
+            break;
         }
-        return out;
-    }
 
-    /// The vector @p v is read after the plan (by the application of an operator).
-    void keep(int v)
-    {
-        auto& vector = m_plan.vectors[v];
-        if (vector.kind == Vector::Kind::Temporary) vector.kind = Vector::Kind::Kept;
-        if (vector.kind == Vector::Kind::Join)
-            for (const int piece : sofa::type::vector<int>(vector.pieces)) keep(piece);
-    }
-
-    /// The vectors holding the values of @p v (itself, or its pieces if it is a join).
-    sofa::type::vector<int> storageOf(int v) const
-    {
-        const auto& vector = m_plan.vectors[v];
-        return vector.kind == Vector::Kind::Join ? vector.pieces : sofa::type::vector<int>{ v };
-    }
-
-    bool touches(const Instruction& i, int v) const
-    {
-        for (const int operand : i.vectors())
-            for (const int s : storageOf(operand))
-                if (s == v) return true;
-        return false;
-    }
-
-    /*********************************************************************************
-     * Passes
-     *********************************************************************************/
-
-    /// Repeats the call preparing a linearization, if another call of the component happened
-    /// in between.
-    void repeatLinearizations()
-    {
-        std::map<std::pair<const void*, char>, const Node*> held;
-        sofa::type::vector<Instruction> code;
-        const auto ensure = [&](const Linearization& l)
+        case Operation::GradientDerivative:
         {
-            const auto it = held.find({ l.component, l.what });
-            if (it == held.end()) // prepared before the plan
-            {
-                if (std::find(m_plan.requirements.begin(), m_plan.requirements.end(), l) == m_plan.requirements.end())
-                    m_plan.requirements.push_back(l);
-                return;
-            }
-            if (it->second == l.node) return;
+            // addDForce adds (kFactor K + bFactor B) t, with the stiffness K = -dg/dy and the
+            // damping B = -dg/dr computed by addForce
+            const int point = valueOf(*call.inputs[0]);
+            const int rate = valueOf(*call.inputs[1]);
+            const int tangent = valueOf(*call.inputs[2]);
+            prepareComponent(*call.linearization);
 
-            // the last call preparing it, again (in a scratch vector)
-            const auto last = std::find_if(code.rbegin(), code.rend(), [&](const Instruction& i) { return i.prepares == l; });
-            if (last == code.rend()) throw std::logic_error("expression: a linearization is used but never prepared");
-            auto again = *last;
-            if (again.kind != Kind::UpdateK)
-            {
-                Vector scratch = m_plan.vectors[again.out];
-                scratch.kind = Vector::Kind::Temporary;
-                scratch.name += "'";
-                m_plan.vectors.push_back(scratch);
-                again.out = static_cast<int>(m_plan.vectors.size()) - 1;
-                if (again.kind == Kind::AddForce) code.push_back({ Kind::Clear, again.node, again.out });
-            }
-            code.push_back(again);
-            it->second = l.node;
-        };
-
-        for (const auto& i : m_plan.instructions)
-        {
-            for (const auto& l : i.needs) ensure(l);
-            code.push_back(i);
-            if (i.prepares.component) held[{ i.prepares.component, i.prepares.what }] = i.prepares.node;
+            const SReal kFactor = -coefficient * call.factor;
+            const SReal bFactor = -coefficient * call.secondFactor;
+            addTask({ Action::AddDForce, &call, output, { point, rate, tangent }, kFactor, bFactor });
+            break;
         }
-        for (const auto& l : m_neededAtEnd) ensure(l);
-        m_plan.instructions = std::move(code);
+
+        case Operation::Pullback:
+        {
+            // applyJT adds J^T c. With another coefficient than 1, J^T c is computed in a vector
+            // of its own, and then added with the right coefficient.
+            const int cotangent = valueOf(*call.inputs[1]);
+            prepareComponent(*call.linearization);
+
+            if (coefficient == 1)
+            {
+                addTask({ Action::ApplyJT, &call, output, { cotangent } });
+            }
+            else
+            {
+                const int pulledBack = newVector(call, Vector::Storage::Temporary);
+                addTask({ Action::SetToZero, &call, pulledBack });
+                addTask({ Action::ApplyJT, &call, pulledBack, { cotangent } });
+                addTask({ Action::CombineVectors, &call, output, { output, pulledBack }, coefficient });
+            }
+            break;
+        }
+
+        case Operation::PullbackDerivative:
+        {
+            // the geometric stiffness of the mapping, for the cotangent c, applied to t
+            const int cotangent = valueOf(*call.inputs[1]);
+            const int tangent = valueOf(*call.inputs[2]);
+            prepareComponent(*call.linearization);
+            prepareGeometricStiffness(call);
+
+            addTask({ Action::ApplyDJT, &call, output, { cotangent, tangent }, coefficient });
+            break;
+        }
+
+        case Operation::MetricProduct:
+        {
+            // addMDx has no point argument: the mass is the one of the current state
+            const int tangent = valueOf(*call.inputs[1]);
+
+            addTask({ Action::AddMDx, &call, output, { tangent }, coefficient });
+            break;
+        }
+
+        default:
+            throw std::logic_error("expression: " + call.label() + " is not a call adding to its output");
+    }
+}
+
+int Compiler::scalarValueOf(const Node& node)
+{
+    const int output = newScalar(node);
+
+    switch (node.operation)
+    {
+        case Operation::Constant:
+        {
+            addTask({ Action::SetScalar, &node, output, {}, node.factor });
+            break;
+        }
+
+        case Operation::Sum:
+        {
+            addTask({ Action::SetScalar, &node, output, {}, 0 });
+            for (const auto& term : node.inputs)
+            {
+                addScalarInto(*term, output, 1);
+            }
+            break;
+        }
+
+        case Operation::Scale:
+        {
+            addTask({ Action::SetScalar, &node, output, {}, 0 });
+            addScalarInto(*node.inputs[0], output, node.factor);
+            break;
+        }
+
+        case Operation::SquaredNorm:
+        {
+            const int field = valueOf(*node.inputs[0]);
+            addTask({ Action::SquaredNorm, &node, output, { field } });
+            break;
+        }
+
+        case Operation::Dot:
+        {
+            const int cotangent = valueOf(*node.inputs[0]);
+            const int tangent = valueOf(*node.inputs[1]);
+            addTask({ Action::Dot, &node, output, { cotangent, tangent } });
+            break;
+        }
+
+        case Operation::Value:
+        {
+            const int point = valueOf(*node.inputs[0]);
+            addTask({ Action::GetPotentialEnergy, &node, output, { point } });
+            break;
+        }
+
+        default:
+            throw std::logic_error("expression: no translation for the scalar " + node.label());
     }
 
-    /// A temporary copied into a vector, and not used afterwards, is computed in that vector.
-    void removeCopies()
-    {
-        auto& code = m_plan.instructions;
-        const auto& vectors = m_plan.vectors;
-        const auto isPiece = [&](int v)
-        {
-            return std::any_of(vectors.begin(), vectors.end(), [v](const Vector& j)
-                { return std::find(j.pieces.begin(), j.pieces.end(), v) != j.pieces.end(); });
-        };
+    m_computedValues[&node] = output;
+    return output;
+}
 
-        for (std::size_t i = 0; i < code.size(); ++i)
+/// output += coefficient * (the value of the scalar node). A sum used only here is added term by term.
+void Compiler::addScalarInto(const Node& node, int output, SReal coefficient)
+{
+    const bool isUsedOnlyHere = hasNoVectorOfItsOwn(node);
+
+    if (node.operation == Operation::Sum && isUsedOnlyHere)
+    {
+        for (const auto& term : node.inputs)
         {
-            const Instruction copy = code[i];
-            if (copy.kind != Kind::VOp || copy.a < 0 || copy.b >= 0) continue;
-            const int from = copy.a, to = copy.out;
-            const auto& f = vectors[from];
-            const auto& t = vectors[to];
-            if (f.kind != Vector::Kind::Temporary || isPiece(from) || f.states != t.states || f.point != t.point
-                || (t.kind != Vector::Kind::Temporary && t.kind != Vector::Kind::Variable))
+            addScalarInto(*term, output, coefficient);
+        }
+        return;
+    }
+
+    if (node.operation == Operation::Scale && isUsedOnlyHere)
+    {
+        addScalarInto(*node.inputs[0], output, coefficient * node.factor);
+        return;
+    }
+
+    const int value = valueOf(node);
+    addTask({ Action::AddScalar, &node, output, { value }, coefficient });
+}
+
+
+/*****************************************************************************************
+ * The data the components keep from one call to the next
+ *
+ * A mapping computes its Jacobian in apply; a force field computes its stiffness in addForce.
+ * The methods applying them (applyJ, applyJT, applyDJT, addDForce) need the component to be
+ * prepared at the right point. The compiler follows what each component is prepared for, and
+ * calls it again when needed.
+ *****************************************************************************************/
+
+/// Makes the component hold the data computed at the node: a Map (mapping) or a Gradient (force field).
+void Compiler::prepareComponent(const Node& mapOrGradient)
+{
+    const void* component = componentPreparedBy(mapOrGradient);
+
+    const auto prepared = m_componentPreparedFor.find(component);
+    if (prepared != m_componentPreparedFor.end() && prepared->second == &mapOrGradient)
+    {
+        return;
+    }
+
+    // When the plan applies an operator, the linearization of the operator prepared it
+    if (isImported(mapOrGradient))
+    {
+        auto& required = m_plan.requiredComponentStates;
+        const bool alreadyRequired = std::any_of(required.begin(), required.end(),
+            [&](const ComponentState& state) { return state.preparedFor == &mapOrGradient; });
+
+        if (!alreadyRequired)
+        {
+            required.push_back({ component, false, &mapOrGradient, variablesOf(mapOrGradient) });
+        }
+        return;
+    }
+
+    // Computing its value calls the component, which prepares it
+    const bool isMap = mapOrGradient.operation == Operation::Map;
+    const bool valueIsNeeded = isMap || m_numberOfUses.contains(&mapOrGradient);
+    if (valueIsNeeded && !m_computedValues.contains(&mapOrGradient))
+    {
+        valueOf(mapOrGradient);
+        return;
+    }
+
+    // Otherwise (its value is not needed, or the component was called at another point since
+    // then), the component is called again, with an output vector of its own
+    const int point = valueOf(*mapOrGradient.inputs[0]);
+    const int unusedOutput = newVector(mapOrGradient, Vector::Storage::Temporary);
+
+    if (isMap)
+    {
+        addTask({ Action::Apply, &mapOrGradient, unusedOutput, { point } });
+    }
+    else
+    {
+        const int rate = valueOf(*mapOrGradient.inputs[1]);
+        addTask({ Action::SetToZero, &mapOrGradient, unusedOutput });
+        addTask({ Action::AddForce, &mapOrGradient, unusedOutput, { point, rate } });
+    }
+
+    m_componentPreparedFor[component] = &mapOrGradient;
+}
+
+/// Makes the mapping hold its geometric stiffness for the cotangent of the PullbackDerivative.
+void Compiler::prepareGeometricStiffness(const Node& pullbackDerivative)
+{
+    const void* mapping = pullbackDerivative.mapping;
+    const Node& cotangent = *pullbackDerivative.inputs[1];
+
+    const auto prepared = m_geometricStiffnessPreparedFor.find(mapping);
+    if (prepared != m_geometricStiffnessPreparedFor.end() && prepared->second == &cotangent)
+    {
+        return;
+    }
+
+    // When the plan applies an operator, the linearization of the operator prepared it
+    if (isImported(cotangent))
+    {
+        auto& required = m_plan.requiredComponentStates;
+        const bool alreadyRequired = std::any_of(required.begin(), required.end(),
+            [&](const ComponentState& state) { return state.isGeometricStiffness && state.preparedFor == &cotangent; });
+
+        if (!alreadyRequired)
+        {
+            required.push_back({ mapping, true, &cotangent, variablesOf(cotangent) });
+        }
+        return;
+    }
+
+    const int force = valueOf(cotangent);
+    addTask({ Action::UpdateK, &pullbackDerivative, -1, { force } });
+    m_geometricStiffnessPreparedFor[mapping] = &cotangent;
+}
+
+
+/*****************************************************************************************
+ * The vectors
+ *****************************************************************************************/
+
+int Compiler::newVector(const Node& node, Vector::Storage storage, const std::string& suffix)
+{
+    Vector vector;
+    vector.storage = storage;
+    vector.isPoint = node.space == Space::Point;
+    vector.states = node.states;
+    vector.node = &node;
+    vector.slots.assign(node.states.size(), -1);
+    vector.name = nameOf(node) + suffix;
+    vector.definition = node.operation == Operation::Variable ? vector.name : m_names->definition(node);
+
+    m_plan.vectors.push_back(vector);
+    return static_cast<int>(m_plan.vectors.size()) - 1;
+}
+
+int Compiler::newScalar(const Node& node)
+{
+    m_plan.scalarNames.push_back(nameOf(node));
+    return static_cast<int>(m_plan.scalarNames.size()) - 1;
+}
+
+int Compiler::vectorOfVariable(const Node& variable)
+{
+    const auto known = m_computedValues.find(&variable);
+    if (known != m_computedValues.end())
+    {
+        return known->second;
+    }
+
+    const int vector = newVector(variable, Vector::Storage::Variable);
+    m_computedValues[&variable] = vector;
+    return vector;
+}
+
+/// Fields on different states, seen as one field: no storage, the vector of each piece on its states.
+int Compiler::joinOf(const Node& join)
+{
+    const int output = newVector(join, Vector::Storage::Join);
+
+    for (auto* state : join.states)
+    {
+        for (const auto& piece : join.inputs)
+        {
+            const bool isOnThisState = std::binary_search(piece->states.begin(), piece->states.end(), state);
+            if (!isOnThisState)
             {
                 continue;
             }
-            bool usedAfter = false;
-            for (std::size_t j = i + 1; j < code.size() && !usedAfter; ++j) usedAfter = touches(code[j], from);
-            if (usedAfter) continue;
 
-            // from is written first by code[first]; to must not be used in between, except by
-            // code[first] if it is a vOp reading to element by element (to = to + k b, to = k to)
-            std::size_t first = 0;
-            while (!touches(code[first], from)) ++first;
-            bool safe = true;
-            for (std::size_t j = first; j < i && safe; ++j)
-            {
-                const auto& w = code[j];
-                const bool elementwise = j == first && w.kind == Kind::VOp && w.out == from && (w.b != to || w.a < 0);
-                safe = !touches(w, to) || elementwise;
-            }
-            if (!safe) continue;
+            int pieceVector = valueOf(*piece);
 
-            for (std::size_t j = first; j < i; ++j)
+            // a join of joins: the vector of the inner join on this state
+            const Vector& inner = m_plan.vectors[pieceVector];
+            if (inner.storage == Vector::Storage::Join)
             {
-                for (int* operand : { &code[j].out, &code[j].a, &code[j].b, &code[j].c })
-                    if (*operand == from) *operand = to;
+                const auto position = std::lower_bound(inner.states.begin(), inner.states.end(), state) - inner.states.begin();
+                pieceVector = inner.pieces[position];
             }
-            code.erase(code.begin() + static_cast<std::ptrdiff_t>(i));
-            --i;
+
+            m_plan.vectors[output].pieces.push_back(pieceVector);
         }
     }
 
-    /// Gives each temporary, on each of its states, the first vector of the state which is free
-    /// during its life (from its first to its last use).
-    void allocate()
+    m_computedValues[&join] = output;
+    return output;
+}
+
+/// A value read from the linearization of the applied operator.
+int Compiler::importedValueOf(const Node& node)
+{
+    const int vector = newVector(node, Vector::Storage::Imported);
+
+    m_plan.importedValues.push_back({ &node, vector, variablesOf(node) });
+    m_computedValues[&node] = vector;
+    return vector;
+}
+
+/// The value of the node is kept after the plan, for the plans applying an operator.
+void Compiler::keepTheValueOf(const Node& node)
+{
+    const bool isRecomputedByTheApplication = !node.isField()
+                                              || node.operation == Operation::Variable
+                                              || node.operation == Operation::Zero;
+    if (isRecomputedByTheApplication)
     {
-        std::map<int, std::pair<std::size_t, std::size_t>> lives; // vector -> first and last uses
-        for (std::size_t i = 0; i < m_plan.instructions.size(); ++i)
+        return;
+    }
+
+    if (node.operation == Operation::Join)
+    {
+        for (const auto& piece : node.inputs)
         {
-            for (const int operand : m_plan.instructions[i].vectors())
+            keepTheValueOf(*piece);
+        }
+        return;
+    }
+
+    auto& kept = m_plan.keptValues;
+    const bool alreadyKept = std::any_of(kept.begin(), kept.end(), [&](const KeptValue& value) { return value.node == &node; });
+    if (alreadyKept)
+    {
+        return;
+    }
+
+    // A temporary vector becomes a vector of this plan only. A value computed in the vector of
+    // a variable is copied: the variable can change before the operator is applied.
+    int vector = valueOf(node);
+    if (m_plan.vectors[vector].storage == Vector::Storage::Temporary)
+    {
+        m_plan.vectors[vector].storage = Vector::Storage::Kept;
+    }
+    else if (m_plan.vectors[vector].storage != Vector::Storage::Kept)
+    {
+        const int copy = newVector(node, Vector::Storage::Kept);
+        addTask({ Action::CombineVectors, &node, copy, { vector, -1 } });
+        vector = copy;
+    }
+
+    kept.push_back({ &node, vector, variablesOf(node) });
+}
+
+
+/*****************************************************************************************
+ * Helpers
+ *****************************************************************************************/
+
+/**
+ * The terms of a sum, with their coefficients. With @p expand, a sum (or a scale) gives its terms,
+ * expanded too if they are sums with no vector of their own. Any other node is one term.
+ */
+void Compiler::collectTerms(const Node& node, SReal coefficient, bool expand, sofa::type::vector<Term>& terms) const
+{
+    if (node.isZero() || coefficient == 0)
+    {
+        return;
+    }
+
+    if (expand && node.operation == Operation::Sum)
+    {
+        for (const auto& term : node.inputs)
+        {
+            collectTerms(*term, coefficient, hasNoVectorOfItsOwn(*term), terms);
+        }
+        return;
+    }
+
+    if (expand && node.operation == Operation::Scale)
+    {
+        const Node& scaled = *node.inputs[0];
+        collectTerms(scaled, coefficient * node.factor, hasNoVectorOfItsOwn(scaled), terms);
+        return;
+    }
+
+    terms.push_back({ &node, coefficient });
+}
+
+/// Is the node added into the vector of its only user (a sum, a scale, a projection), instead of being computed in its own vector?
+bool Compiler::hasNoVectorOfItsOwn(const Node& node) const
+{
+    return m_addedIntoTheirUser.contains(&node) && !isImported(node) && !m_computedValues.contains(&node);
+}
+
+/// When the plan applies an operator: is the value of the node read from the linearization of the operator?
+bool Compiler::isImported(const Node& node) const
+{
+    const bool isRecomputed = !node.isField()
+                              || node.operation == Operation::Variable
+                              || node.operation == Operation::Join
+                              || node.operation == Operation::Zero;
+
+    return m_options.appliedSeed && !isRecomputed && !m_nodesDependingOnTheSeed.contains(&node);
+}
+
+/// Are the two variables the same storage: the same variable, or bound to the same vector of the scene (e.g. x and position)?
+bool Compiler::shareTheirVector(const Node& variable, const Node& otherVariable) const
+{
+    if (&variable == &otherVariable)
+    {
+        return true;
+    }
+
+    if (!m_options.sceneVectorOf || variable.space != otherVariable.space)
+    {
+        return false;
+    }
+
+    for (auto* state : variable.states)
+    {
+        const core::VecId vector = m_options.sceneVectorOf(&variable, state);
+        const core::VecId otherVector = m_options.sceneVectorOf(&otherVariable, state);
+        if (!vector.isNull() && vector.getType() == otherVector.getType() && vector.getIndex() == otherVector.getIndex())
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Is the vector the vector of the variable, or a join with a piece in it?
+bool Compiler::isStoredIn(int vector, int variableVector) const
+{
+    const auto& pieces = m_plan.vectors[vector].pieces;
+    return vector == variableVector || std::find(pieces.begin(), pieces.end(), variableVector) != pieces.end();
+}
+
+/// Does computing the value read the vector of the variable: through a variable sharing it, or a
+/// value already computed and stored in it?
+bool Compiler::readsTheVectorOf(const NodePtr& value, const Node& variable) const
+{
+    const int variableVector = m_computedValues.at(&variable);
+
+    for (const Node* node : topologicalOrder({ value }, true))
+    {
+        if (node->operation == Operation::Variable)
+        {
+            if (shareTheirVector(*node, variable))
             {
-                for (const int v : storageOf(operand))
+                return true;
+            }
+            continue;
+        }
+
+        const auto computed = m_computedValues.find(node);
+        if (computed != m_computedValues.end() && node->isField() && isStoredIn(computed->second, variableVector))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// After an assignment: the values depending on the variable, or stored in its vector, must be
+/// computed again, and the components prepared with them must be prepared again.
+void Compiler::forgetTheValuesDependingOn(const Node& variable)
+{
+    // the variables whose vector changed: this one, and the ones bound to the same vector of the scene
+    sofa::type::vector<const Node*> changedVariables;
+    sofa::type::vector<int> changedVectors;
+    for (const auto& [node, vector] : m_computedValues)
+    {
+        if (node->operation == Operation::Variable && shareTheirVector(*node, variable))
+        {
+            changedVariables.push_back(node);
+            changedVectors.push_back(vector);
+        }
+    }
+
+    std::unordered_map<const Node*, bool> alreadyKnown;
+
+    std::erase_if(m_computedValues, [&](const auto& computed)
+    {
+        const Node& node = *computed.first;
+        if (node.operation == Operation::Variable)
+        {
+            return false;
+        }
+
+        bool isStoredInAChangedVector = false;
+        for (const int changedVector : changedVectors)
+        {
+            isStoredInAChangedVector = isStoredInAChangedVector || (node.isField() && isStoredIn(computed.second, changedVector));
+        }
+
+        return isStoredInAChangedVector || dependsOnOneOf(node, changedVariables, alreadyKnown);
+    });
+
+    for (auto* preparations : { &m_componentPreparedFor, &m_geometricStiffnessPreparedFor })
+    {
+        for (auto& [component, preparedFor] : *preparations)
+        {
+            if (preparedFor && dependsOnOneOf(*preparedFor, changedVariables, alreadyKnown))
+            {
+                preparedFor = nullptr;
+            }
+        }
+    }
+
+    for (const auto& kept : m_plan.keptValues)
+    {
+        if (dependsOnOneOf(*kept.node, changedVariables, alreadyKnown))
+        {
+            throw std::logic_error("expression: '" + variable.name + "' is assigned after the linearization of an "
+                                   "operator depending on it: linearize after the assignment");
+        }
+    }
+}
+
+/// Counts the uses of the value of each node: by the statements, and by the other nodes.
+void Compiler::countUses()
+{
+    sofa::type::vector<NodePtr> roots;
+    for (const auto& statement : m_plan.statements)
+    {
+        if (statement.kind != Statement::Kind::Linearize)
+        {
+            ++m_numberOfUses[statement.value.get()];
+        }
+        roots.push_back(statement.value);
+    }
+
+    for (const Node* node : topologicalOrder(roots, true))
+    {
+        if (isImported(*node))
+        {
+            continue;
+        }
+
+        for (const auto& input : node->inputs)
+        {
+            ++m_numberOfUses[input.get()];
+        }
+    }
+
+    // The users which add their inputs into their own vector: a sum, a scale, a projection, and a
+    // retraction for its scaled tangent (x + a t is one operation)
+    for (const Node* user : topologicalOrder(roots, true))
+    {
+        for (std::size_t position = 0; position < user->inputs.size(); ++position)
+        {
+            const Node& input = *user->inputs[position];
+
+            const bool addsItsInput = user->operation == Operation::Sum
+                                      || user->operation == Operation::Scale
+                                      || user->operation == Operation::Project
+                                      || (user->operation == Operation::Retract && position == 1 && input.operation == Operation::Scale);
+            const bool isAddedIntoAVectorOfItsUser = input.isField() ? isAddedIntoAVector(input)
+                                                                     : input.operation == Operation::Sum || input.operation == Operation::Scale;
+
+            if (addsItsInput && isAddedIntoAVectorOfItsUser && m_numberOfUses[&input] == 1 && !isImported(*user))
+            {
+                m_addedIntoTheirUser.insert(&input);
+            }
+        }
+    }
+}
+
+/// The formula of the statement, for the printouts.
+std::string Compiler::describe(const Statement& statement) const
+{
+    FormulaWriter writer({ statement.value }, FormulaWriter::Naming::Shared);
+
+    switch (statement.kind)
+    {
+        case Statement::Kind::Assign:
+            return writer.print(*statement.value, FormulaWriter::variableName(*statement.target), " <- ");
+
+        case Statement::Kind::Evaluate:
+            return writer.print(*statement.value, nameOf(*statement.value));
+
+        case Statement::Kind::Linearize:
+            return "linearize "
+                   + writer.print(*statement.value, "(" + FormulaWriter::variableName(*statement.target) + ")", " -> ");
+    }
+    return {};
+}
+
+std::string Compiler::nameOf(const Node& node) const
+{
+    if (node.operation == Operation::Variable)
+    {
+        return FormulaWriter::variableName(node);
+    }
+
+    if (node.operation == Operation::Constant)
+    {
+        return FormulaWriter::number(node.factor);
+    }
+
+    if (const auto* name = m_names->nameOf(&node))
+    {
+        return *name;
+    }
+
+    return "tmp";
+}
+
+void Compiler::recordTheComponentStatesAtTheEnd()
+{
+    for (const auto& [component, preparedFor] : m_componentPreparedFor)
+    {
+        const auto variables = preparedFor ? variablesOf(*preparedFor) : sofa::type::vector<const Node*> {};
+        m_plan.componentStatesAtEnd.push_back({ component, false, preparedFor, variables });
+    }
+
+    for (const auto& [mapping, cotangent] : m_geometricStiffnessPreparedFor)
+    {
+        const auto variables = cotangent ? variablesOf(*cotangent) : sofa::type::vector<const Node*> {};
+        m_plan.componentStatesAtEnd.push_back({ mapping, true, cotangent, variables });
+    }
+}
+
+
+/*****************************************************************************************
+ * The reuse of the temporary vectors
+ *****************************************************************************************/
+
+/**
+ * Gives each temporary vector, on each of its states, a slot: a vector of the Program. With
+ * reuse, a slot is shared by the temporary vectors which are not alive at the same time (from
+ * their first to their last use). Without reuse, each temporary vector has its own slots.
+ */
+void assignSlotsToTheTemporaryVectors(Plan& plan, bool reuse)
+{
+    // the first and the last task using each temporary vector
+    std::map<int, std::pair<std::size_t, std::size_t>> lifetimes;
+    for (std::size_t task = 0; task < plan.tasks.size(); ++task)
+    {
+        for (const int used : plan.tasks[task].vectorsUsed())
+        {
+            const Vector& vector = plan.vectors[used];
+            const auto stored = vector.storage == Vector::Storage::Join ? vector.pieces : sofa::type::vector<int> { used };
+
+            for (const int storedVector : stored)
+            {
+                if (plan.vectors[storedVector].storage != Vector::Storage::Temporary)
                 {
-                    if (m_plan.vectors[v].kind != Vector::Kind::Temporary) continue;
-                    const auto [it, isNew] = lives.insert({ v, { i, i } });
-                    it->second.second = i;
+                    continue;
+                }
+
+                const auto [lifetime, isNew] = lifetimes.insert({ storedVector, { task, task } });
+                lifetime->second.second = task;
+            }
+        }
+    }
+
+    sofa::type::vector<std::pair<std::pair<std::size_t, std::size_t>, int>> byFirstUse;
+    for (const auto& [vector, lifetime] : lifetimes)
+    {
+        byFirstUse.push_back({ lifetime, vector });
+    }
+    std::sort(byFirstUse.begin(), byFirstUse.end());
+
+    // on each state, for each kind of vector (positions or derivatives): the last use of each slot
+    std::map<std::pair<const void*, bool>, sofa::type::vector<std::size_t>> slotsInUseUntil;
+    for (const auto& [lifetime, index] : byFirstUse)
+    {
+        Vector& vector = plan.vectors[index];
+        for (std::size_t stateIndex = 0; stateIndex < vector.states.size(); ++stateIndex)
+        {
+            auto& slots = slotsInUseUntil[{ vector.states[stateIndex], vector.isPoint }];
+
+            std::size_t slot = slots.size();
+            if (reuse)
+            {
+                slot = 0;
+                while (slot < slots.size() && slots[slot] >= lifetime.first)
+                {
+                    ++slot;
                 }
             }
-        }
-        sofa::type::vector<std::pair<std::pair<std::size_t, std::size_t>, int>> byStart;
-        for (const auto& [v, life] : lives) byStart.push_back({ life, v });
-        std::sort(byStart.begin(), byStart.end());
 
-        // per state (and kind of vector), the last use of each vector of the pool
-        std::map<std::pair<const void*, bool>, sofa::type::vector<std::size_t>> busyUntil;
-        for (const auto& [life, v] : byStart)
-        {
-            auto& vector = m_plan.vectors[v];
-            for (std::size_t k = 0; k < vector.states.size(); ++k)
+            if (slot == slots.size())
             {
-                auto& pool = busyUntil[{ vector.states[k], vector.point }];
-                std::size_t slot = 0;
-                while (slot < pool.size() && pool[slot] >= life.first) ++slot;
-                if (slot == pool.size()) pool.push_back(0);
-                pool[slot] = life.second;
-                vector.slots[k] = static_cast<int>(slot);
+                slots.push_back(0);
             }
+            slots[slot] = lifetime.second;
+            vector.slots[stateIndex] = static_cast<int>(slot);
         }
     }
-
-    CompileOptions m_options;
-    std::unique_ptr<FormulaWriter> m_names; ///< names of the vectors
-    Plan m_plan;
-
-    std::unordered_set<const Node*> m_applied;         ///< nodes depending on the applied seed
-    std::unordered_map<const Node*, int> m_uses;       ///< number of uses of each value
-    std::unordered_map<const Node*, const Node*> m_user; ///< a node using it (nullptr: a statement)
-
-    std::unordered_map<const Node*, int> m_value;      ///< vector (or scalar) of the values computed
-    std::unordered_map<const Node*, int> m_variables;  ///< vector of the variables
-    std::set<Linearization> m_prepared;                ///< linearizations prepared, still valid
-    sofa::type::vector<Linearization> m_neededAtEnd;   ///< linearizations of the Linearize statements
-};
+}
 
 }  // namespace
 
+
 Plan compile(const Statements& statements, const CompileOptions& options)
 {
-    Plan plan = Compiler(statements, options).result();
+    // 1. the translation of the statements into tasks
+    Compiler compiler(statements, options);
+    Plan plan = compiler.takePlan();
+
+    // 2. the vectors of the Program used by the temporary vectors
+    assignSlotsToTheTemporaryVectors(plan, options.reuseTemporaryVectors);
+
+    // 3. the order between the tasks
     plan.dependencies = dependenciesOf(plan, options);
+
     return plan;
 }
 

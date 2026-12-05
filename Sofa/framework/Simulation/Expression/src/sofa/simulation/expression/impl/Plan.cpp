@@ -24,36 +24,61 @@
 namespace sofa::simulation::expression
 {
 
-bool Instruction::isComponentCall() const
+bool Task::callsAComponent() const
 {
-    switch (kind)
+    switch (action)
     {
-        case Kind::Clear: case Kind::VOp: case Kind::Written:
-        case Kind::SquaredNorm: case Kind::Dot: case Kind::SetScalar: case Kind::AddScalar:
+        case Action::SetToZero:
+        case Action::CombineVectors:
+        case Action::SquaredNorm:
+        case Action::Dot:
+        case Action::SetScalar:
+        case Action::AddScalar:
             return false;
+
         default:
             return true;
     }
 }
 
-sofa::type::vector<int> Instruction::vectors() const
+bool Task::computesAScalar() const
 {
-    switch (kind)
+    switch (action)
     {
-        case Kind::SetScalar: case Kind::AddScalar:
-            return {};
-        case Kind::Energy: case Kind::SquaredNorm:
-            return { a };
-        case Kind::Dot:
-            return { a, b };
+        case Action::GetPotentialEnergy:
+        case Action::SquaredNorm:
+        case Action::Dot:
+        case Action::SetScalar:
+        case Action::AddScalar:
+            return true;
+
         default:
+            return false;
+    }
+}
+
+sofa::type::vector<int> Task::vectorsUsed() const
+{
+    sofa::type::vector<int> result;
+
+    if (!computesAScalar() && output >= 0)
+    {
+        result.push_back(output);
+    }
+
+    const bool inputsAreScalars = action == Action::AddScalar || action == Action::SetScalar;
+    if (!inputsAreScalars)
+    {
+        for (const int input : inputs)
         {
-            sofa::type::vector<int> result;
-            for (const int v : { out, a, b, c })
-                if (v >= 0) result.push_back(v);
-            return result;
+            if (input >= 0)
+            {
+                result.push_back(input);
+            }
         }
     }
+
+    return result;
 }
 
 }  // namespace sofa::simulation::expression

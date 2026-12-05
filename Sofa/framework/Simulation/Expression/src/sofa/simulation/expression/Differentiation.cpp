@@ -34,7 +34,7 @@ namespace
 
 void checkIsVariable(const Field& wrt)
 {
-    if (wrt.isNull() || wrt.node()->op != Op::Variable)
+    if (wrt.isNull() || wrt.node()->operation != Operation::Variable)
     {
         throw std::invalid_argument("expression: differentiation is only supported with respect to a Variable");
     }
@@ -148,7 +148,7 @@ Field grad(const Scalar& s, const Field& wrt, const DiffOptions& options)
     return { s.graph(), reverseSweep(g, s.node(), wrt.node(), g.constant(1), options) };
 }
 
-LinOp grad(const Field& f, const Field& wrt, const DiffOptions& options)
+LinearOperator grad(const Field& f, const Field& wrt, const DiffOptions& options)
 {
     checkIsVariable(wrt);
     auto& g = *f.graph();
@@ -171,16 +171,16 @@ Field vjp(const Field& f, const Field& wrt, const Field& c, const DiffOptions& o
     return { f.graph(), reverseSweep(g, f.node(), wrt.node(), c.node(), options) };
 }
 
-LinOp transpose(const LinOp& op, const DiffOptions& options)
+LinearOperator transpose(const LinearOperator& linearOperator, const DiffOptions& options)
 {
-    auto& g = *op.graph();
-    const auto seed = g.freshVariable(Space::Tangent, op.isZero() ? StateList{} : op.output()->states, "adjoint");
-    if (op.isZero())
+    auto& g = *linearOperator.graph();
+    const auto seed = g.freshVariable(Space::Tangent, linearOperator.isZero() ? StateList{} : linearOperator.output()->states, "adjoint");
+    if (linearOperator.isZero())
     {
-        return { op.graph(), seed, nullptr };
+        return { linearOperator.graph(), seed, nullptr };
     }
     // the operator is linear in its seed: its VJP with respect to the seed is its adjoint
-    return { op.graph(), seed, reverseSweep(g, op.output(), op.seed(), seed, options) };
+    return { linearOperator.graph(), seed, reverseSweep(g, linearOperator.output(), linearOperator.seed(), seed, options) };
 }
 
 }  // namespace sofa::simulation::expression

@@ -25,116 +25,164 @@
 
 /**
  * @file Plan.h
- * @brief Statements compiled into a Plan: a flat list of instructions, and the vectors they use.
+ * @brief Statements compiled into a Plan: the list of tasks to run, and the vectors they use.
+ *
+ * A task is one call of a SOFA component method, or one operation on vectors. The compiler
+ * (Compiler.h) writes the plan; the Program runs it, task after task.
  */
 namespace sofa::simulation::expression
 {
 
-/// A component whose hidden state is prepared by one call and used by others (see Node::linearization).
-struct SOFA_SIMULATION_EXPRESSION_API Linearization
-{
-    const void* component { nullptr };
-    char what { 0 };            ///< 'J': mapping applied at a point ; 'K': mapping prepared for a
-                                ///< cotangent (updateK) ; 'G': force field called at a point (addForce)
-    const Node* node { nullptr }; ///< the Map, the cotangent or the Gradient
-    auto operator<=>(const Linearization&) const = default;
-};
-
 /**
- * @brief One atomic operation: a call of a component method, or an operation on vectors.
+ * @brief One call of a component method, or one operation on vectors.
  *
- * Operands are indices of vectors in the Plan (or of scalars for the scalar instructions).
- * -1 means no operand.
+ * The output and the inputs are indices in Plan::vectors, or in the scalars of the plan for the
+ * tasks computing a scalar. An input equal to -1 is absent (a zero vector).
+ *
+ * | action                  | computes                                        | SOFA method                         |
+ * |-------------------------|-------------------------------------------------|-------------------------------------|
+ * | SetToZero               | output = 0                                      | resetVec                            |
+ * | CombineVectors          | output = inputs[0] + factor * inputs[1]         | vOp                                 |
+ * | ProjectResponse         | output = P output                               | projectResponse of the constraints  |
+ * | PropagateToMappedStates | output (a variable of the scene) is pushed to the mapped states | apply / applyJ of the mappings |
+ * | Apply                   | output = phi(inputs[0])                         | BaseMapping::apply                  |
+ * | ApplyJ                  | output = J inputs[0]                            | BaseMapping::applyJ                 |
+ * | ApplyJT                 | output += J^T inputs[0]                         | BaseMapping::applyJT                |
+ * | UpdateK                 | prepares the geometric stiffness for the force inputs[0] | BaseMapping::updateK       |
+ * | ApplyDJT                | output += factor dJ^T[inputs[0]] inputs[1]      | BaseMapping::applyDJT               |
+ * | AddForce                | output += force at the point inputs[0] and the rate inputs[1] | BaseForceField::addForce |
+ * | AddDForce               | output += (factor K + secondFactor B) inputs[2], at inputs[0], inputs[1] | BaseForceField::addDForce |
+ * | AddMDx                  | output += factor M inputs[0]                    | BaseMass::addMDx                    |
+ * | GetPotentialEnergy      | scalar output = energy at the point inputs[0]   | BaseForceField::getPotentialEnergy  |
+ * | SquaredNorm             | scalar output = |inputs[0]|^2                   | vDot                                |
+ * | Dot                     | scalar output = <inputs[0], inputs[1]>          | vDot                                |
+ * | SetScalar               | scalar output = factor                          |                                     |
+ * | AddScalar               | scalar output += factor * scalar inputs[0]      |                                     |
  */
-struct SOFA_SIMULATION_EXPRESSION_API Instruction
+struct SOFA_SIMULATION_EXPRESSION_API Task
 {
-    enum class Kind
+    enum class Action
     {
-        Clear,       ///< out = 0
-        VOp,         ///< out = a + factor * b   (a, b optional; -1: zero)
-        Project,     ///< out = P out           projectResponse of the constraints on the states of out
-        Written,     ///< out (a variable) has a new value (bookkeeping, nothing computed)
-        Propagate,   ///< out (a variable of the scene) has a new value: pushed to the mapped states
-        Apply,       ///< out = phi(a)                                  BaseMapping::apply
-        ApplyJ,      ///< out = J a                                     BaseMapping::applyJ
-        ApplyJT,     ///< out += J^T a                                  BaseMapping::applyJT
-        UpdateK,     ///< prepares dJ^T[a] (a: cotangent of the child)  BaseMapping::updateK
-        ApplyDJT,    ///< out += factor dJ^T[a] b                       BaseMapping::applyDJT
-        AddForce,    ///< out += -grad psi(a; b)                        BaseForceField::addForce
-        AddDForce,   ///< out += (factor K + factor2 B)(a; b) c         BaseForceField::addDForce
-        AddMDx,      ///< out += factor M b                             BaseMass::addMDx
-        Energy,      ///< scalar out = psi(a)                           BaseForceField::getPotentialEnergy
-        SquaredNorm, ///< scalar out = |a|^2
-        Dot,         ///< scalar out = <a, b>
-        SetScalar,   ///< scalar out = factor
-        AddScalar    ///< scalar out += factor * scalar a
+        SetToZero,
+        CombineVectors,
+        ProjectResponse,
+        PropagateToMappedStates,
+        Apply,
+        ApplyJ,
+        ApplyJT,
+        UpdateK,
+        ApplyDJT,
+        AddForce,
+        AddDForce,
+        AddMDx,
+        GetPotentialEnergy,
+        SquaredNorm,
+        Dot,
+        SetScalar,
+        AddScalar
     };
-    Kind kind;
-    const Node* node { nullptr };   ///< the node it computes (gives the component)
-    int out { -1 }, a { -1 }, b { -1 }, c { -1 };
-    SReal factor { 1 }, factor2 { 0 };
 
-    Linearization prepares;                       ///< the linearization this call prepares, if any
-    sofa::type::vector<Linearization> needs;      ///< the linearizations this call uses
+    Action action;
 
-    [[nodiscard]] bool isComponentCall() const;
+    /// The node this task computes: it gives the component called, and the names in the printouts.
+    const Node* node { nullptr };
 
-    /// Does it compute something? (Written is bookkeeping, done by the Program in the order of the plan.)
-    [[nodiscard]] bool isTask() const { return kind != Kind::Written; }
+    int output { -1 };
+    sofa::type::vector<int> inputs;
+    SReal factor { 1 };
+    SReal secondFactor { 0 };
 
-    /// The operands which are vectors (the others are scalars).
-    [[nodiscard]] sofa::type::vector<int> vectors() const;
+    /// Does this task call a component (a mapping, a force field, a mass, the constraints)?
+    [[nodiscard]] bool callsAComponent() const;
+
+    /// Does this task compute a scalar (its output is a scalar, not a vector)?
+    [[nodiscard]] bool computesAScalar() const;
+
+    /// The vectors this task reads or writes (its output and inputs which are vectors).
+    [[nodiscard]] sofa::type::vector<int> vectorsUsed() const;
 };
 
 /// A vector of a plan: one vector of each of its states.
 struct SOFA_SIMULATION_EXPRESSION_API Vector
 {
-    enum class Kind
+    enum class Storage
     {
-        Temporary, ///< allocated by the Program, reused by other plans when it is dead
-        Kept,      ///< allocated by the Program for this plan only: its value is read later (linearization)
-        Variable,  ///< the vector of a variable (bound to the scene, or owned by the Program)
-        Imported,  ///< a vector kept by the linearization of an operator
-        Join       ///< made of the vectors of other vectors (one per state), no storage
+        Variable,  ///< the vector of a variable: a vector of the scene, or a vector owned by the Program
+        Temporary, ///< a vector of the Program, shared with the other plans when it is not in use
+        Kept,      ///< a vector of the Program for this plan only: read after the plan, to apply an operator
+        Imported,  ///< a Kept vector of another plan (the plan which linearized the operator)
+        Join       ///< no storage: the vectors of other vectors, one per state (see pieces)
     };
-    Kind kind { Kind::Temporary };
-    bool point { false };          ///< VecCoordId or VecDerivId
+
+    Storage storage { Storage::Temporary };
+    bool isPoint { false };        ///< a vector of positions (VecCoord) or of derivatives (VecDeriv)
     StateList states;
-    std::string name, definition;  ///< for printing
-    const Node* node { nullptr };  ///< the node it holds (Variable: the variable)
-    sofa::type::vector<int> pieces; ///< Join: the vectors, one per state
-    sofa::type::vector<int> slots;  ///< Temporary: per state, index in the pool of the Program
+    const Node* node { nullptr };  ///< the node whose value it holds (for a variable: the variable)
+
+    sofa::type::vector<int> pieces; ///< Join: the vector of each state
+    sofa::type::vector<int> slots;  ///< Temporary: on each state, which vector of the Program is used
+
+    std::string name;               ///< for the printouts
+    std::string definition;         ///< for the printouts
 };
 
 /**
- * @brief Compiled statements: the instructions, and the vectors they use.
+ * @brief The hidden data of a component: what a call prepares for the next calls.
  *
- * Built by compile() (impl/Compiler.h), run by a Program. To print it, see inspection/PlanText.h.
+ * - A mapping called with apply at a point keeps its Jacobian: preparedFor is the Map node.
+ * - A force field called with addForce at a point keeps its stiffness: preparedFor is the Gradient node.
+ * - A mapping called with updateK keeps its geometric stiffness: preparedFor is the cotangent node.
+ */
+struct SOFA_SIMULATION_EXPRESSION_API ComponentState
+{
+    const void* component { nullptr };
+    bool isGeometricStiffness { false };
+    const Node* preparedFor { nullptr };      ///< nullptr: changed by the plan, but not usable afterwards
+    sofa::type::vector<const Node*> variables; ///< the variables preparedFor depends on
+};
+
+/// A value computed by a plan and read by another one (the linearization of an operator, read by
+/// the plans applying it).
+struct SOFA_SIMULATION_EXPRESSION_API KeptValue
+{
+    const Node* node { nullptr };
+    int vector { -1 };
+    sofa::type::vector<const Node*> variables; ///< the variables the value depends on
+};
+
+/**
+ * @brief Compiled statements: the tasks, and the vectors they use.
+ *
+ * Built by compile() (Compiler.h), run by a Program. To print it, see inspection/PlanText.h.
  */
 struct SOFA_SIMULATION_EXPRESSION_API Plan
 {
     Statements statements;
-    sofa::type::vector<std::string> descriptions; ///< of the statements, for printing
-    sofa::type::vector<Instruction> instructions;
+    sofa::type::vector<std::string> descriptions; ///< of the statements, for the printouts
+
+    sofa::type::vector<Task> tasks;
     sofa::type::vector<Vector> vectors;
-    std::size_t nbScalars { 0 };
-    sofa::type::vector<std::string> scalarNames;
+    sofa::type::vector<std::string> scalarNames;  ///< one per scalar of the plan
 
-    /// Scalars computed by Evaluate statements, and their index
-    sofa::type::vector<std::pair<const Node*, int>> results;
-
-    /// Linearize statements: values kept for the application of the operators, and their vector
-    sofa::type::vector<std::pair<const Node*, int>> exports;
-
-    /// Linearizations used but not prepared by the plan (prepared by a Linearize statement before)
-    sofa::type::vector<Linearization> requirements;
-
-    /**
-     * For each instruction, the instructions which must be finished before it starts (indices in
-     * instructions, only the direct ones). Instructions which do not depend on each other could
-     * run in parallel. See dependenciesOf() in impl/Dependencies.h for the rules.
-     */
+    /// For each task, the tasks which must be finished before it starts (only the direct ones).
+    /// Tasks which do not depend on each other could run in parallel (see Dependencies.h).
     sofa::type::vector<sofa::type::vector<int>> dependencies;
+
+    /// The scalar computed for each Evaluate statement.
+    sofa::type::vector<std::pair<const Node*, int>> evaluatedScalars;
+
+    /// The values kept for the plans applying an operator (Linearize statements).
+    sofa::type::vector<KeptValue> keptValues;
+
+    /// The values this plan reads from the linearization of an operator (Imported vectors).
+    sofa::type::vector<KeptValue> importedValues;
+
+    /// The component states this plan uses, but does not prepare: a previous plan must have
+    /// prepared them (the linearization of an operator).
+    sofa::type::vector<ComponentState> requiredComponentStates;
+
+    /// The component states at the end of the plan, for the components it called.
+    sofa::type::vector<ComponentState> componentStatesAtEnd;
 };
 
 }  // namespace sofa::simulation::expression

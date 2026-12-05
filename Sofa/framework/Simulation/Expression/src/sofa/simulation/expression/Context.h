@@ -92,7 +92,7 @@ public:
      * @brief Metric of the root space, induced by the metrics of all the states:
      * @f$ M(x) = \sum_k J_k(x)^T M_k J_k(x) @f$, as a lazy operator from tangents to cotangents.
      */
-    LinOp metric(const Field& x);
+    LinearOperator metric(const Field& x);
 
     /// Default bindings of the variables created by this Context.
     struct Binding

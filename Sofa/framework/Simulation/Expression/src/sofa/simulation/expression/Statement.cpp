@@ -28,7 +28,7 @@ namespace sofa::simulation::expression
 
 Statement assign(const Field& variable, const Field& value)
 {
-    if (variable.node()->op != Op::Variable)
+    if (variable.node()->operation != Operation::Variable)
     {
         throw std::invalid_argument("expression: only a variable can be assigned, not " + variable.node()->label());
     }
@@ -44,10 +44,10 @@ Statement evaluate(const Scalar& s)
     return { Statement::Kind::Evaluate, nullptr, s.node() };
 }
 
-Statement linearize(const LinOp& op)
+Statement linearize(const LinearOperator& linearOperator)
 {
-    if (op.isZero()) throw std::invalid_argument("expression: linearization of the zero operator");
-    return { Statement::Kind::Linearize, op.seed(), op.output() };
+    if (linearOperator.isZero()) throw std::invalid_argument("expression: linearization of the zero operator");
+    return { Statement::Kind::Linearize, linearOperator.seed(), linearOperator.output() };
 }
 
 }  // namespace sofa::simulation::expression

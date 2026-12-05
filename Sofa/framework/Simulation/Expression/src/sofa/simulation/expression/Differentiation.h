@@ -69,7 +69,7 @@ SOFA_SIMULATION_EXPRESSION_API Field grad(const Scalar& s, const Field& wrt, con
  * @param wrt a Variable
  * @return the operator dt -> (d f / d wrt) dt
  */
-SOFA_SIMULATION_EXPRESSION_API LinOp grad(const Field& f, const Field& wrt, const DiffOptions& options = {});
+SOFA_SIMULATION_EXPRESSION_API LinearOperator grad(const Field& f, const Field& wrt, const DiffOptions& options = {});
 
 /// Jacobian-vector product (d f / d wrt) t (forward mode).
 SOFA_SIMULATION_EXPRESSION_API Field jvp(const Field& f, const Field& wrt, const Field& t, const DiffOptions& options = {});
@@ -78,6 +78,6 @@ SOFA_SIMULATION_EXPRESSION_API Field jvp(const Field& f, const Field& wrt, const
 SOFA_SIMULATION_EXPRESSION_API Field vjp(const Field& f, const Field& wrt, const Field& c, const DiffOptions& options = {});
 
 /// Adjoint of a linear operator. The seed of the result is a fresh variable.
-SOFA_SIMULATION_EXPRESSION_API LinOp transpose(const LinOp& op, const DiffOptions& options = {});
+SOFA_SIMULATION_EXPRESSION_API LinearOperator transpose(const LinearOperator& linearOperator, const DiffOptions& options = {});
 
 }  // namespace sofa::simulation::expression

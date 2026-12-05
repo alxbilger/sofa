@@ -49,7 +49,7 @@ enum class Space
 };
 
 /// What a node computes. Inputs are in parentheses.
-enum class Op
+enum class Operation
 {
     Variable,           ///< a named value, stored in a vector (see Context)
     Zero,               ///< zero, on some states
@@ -74,7 +74,7 @@ enum class Op
     MetricProduct       ///< (y, t) M(y) t                    BaseMass::addMDx
 };
 
-SOFA_SIMULATION_EXPRESSION_API const char* toString(Op op);
+SOFA_SIMULATION_EXPRESSION_API const char* toString(Operation operation);
 
 struct Node;
 using NodePtr = std::shared_ptr<const Node>;
@@ -83,7 +83,7 @@ using StateList = sofa::type::vector<core::behavior::BaseMechanicalState*>;
 /// A node of an expression. Nodes are immutable and created by a Graph.
 struct SOFA_SIMULATION_EXPRESSION_API Node
 {
-    Op op { Op::Zero };
+    Operation operation { Operation::Zero };
     Space space { Space::Scalar };
     sofa::type::vector<NodePtr> inputs;
     StateList states;     ///< states the value lives on (sorted). Empty for a scalar.
@@ -93,7 +93,7 @@ struct SOFA_SIMULATION_EXPRESSION_API Node
     core::behavior::BaseMass* metric { nullptr };               ///< MetricProduct
 
     SReal factor { 1 };   ///< Scale, Constant: the number ; GradientDerivative: a
-    SReal factor2 { 0 };  ///< GradientDerivative: b
+    SReal secondFactor { 0 };  ///< GradientDerivative: b
     std::string name;     ///< Variable: its name
 
     /**
@@ -107,7 +107,7 @@ struct SOFA_SIMULATION_EXPRESSION_API Node
     std::size_t id { 0 }; ///< creation order in the Graph
 
     [[nodiscard]] bool isField() const { return space != Space::Scalar; }
-    [[nodiscard]] bool isZero() const { return op == Op::Zero || (op == Op::Constant && factor == 0); }
+    [[nodiscard]] bool isZero() const { return operation == Operation::Zero || (operation == Operation::Constant && factor == 0); }
     [[nodiscard]] std::string label() const; ///< e.g. "Map[phi]", for error messages
 };
 
@@ -116,7 +116,7 @@ struct SOFA_SIMULATION_EXPRESSION_API Node
  * sub-expression shared by an expression and its derivative is computed once.
  *
  * The builders simplify their result: scale(1, u) = u, scale(a, scale(b, u)) = scale(a*b, u),
- * zero terms are dropped, linear ops of zero are zero, and a linear op pulls the factor of its
+ * zero terms are dropped, linear operations of zero are zero, and a linear operation pulls the factor of its
  * linear input out (J^T (a c) = a J^T c).
  */
 class SOFA_SIMULATION_EXPRESSION_API Graph
@@ -156,12 +156,12 @@ private:
 
     struct Key
     {
-        Op op;
+        Operation operation;
         Space space;
         const void* component;
         std::vector<const Node*> inputs;
         StateList states;
-        SReal factor, factor2;
+        SReal factor, secondFactor;
         std::string name;
         auto operator<=>(const Key&) const = default;
     };

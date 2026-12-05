@@ -31,34 +31,31 @@ namespace sofa::simulation::expression
 
 struct SOFA_SIMULATION_EXPRESSION_API CompileOptions
 {
-    /// Variables bound to the scene: a new value is pushed to the mapped states.
+    /// Is this variable a vector of the scene? Its new values are then pushed to the mapped states.
     std::function<bool(const Node*)> isSceneVariable;
 
-    /// To compile the application of an operator: what does not depend on its seed is imported
-    /// from its linearization (see the Linearize statement) instead of being computed.
+    /// The vector of the scene a variable is bound to, on a state (null if it is not bound to the
+    /// scene). Two variables bound to the same vector, e.g. x and position, are the same storage.
+    std::function<core::VecId(const Node*, const core::behavior::BaseMechanicalState*)> sceneVectorOf;
+
+    /// To compile the application of an operator: what does not depend on its seed is read from
+    /// the linearization of the operator (see the Linearize statement), instead of being computed.
     const Node* appliedSeed { nullptr };
 
-    /// The vector of the scene a variable is bound to, on a state (null if it is not bound to the
-    /// scene). Two variables bound to the same vector, e.g. x and position, are the same storage:
-    /// used for the dependencies between the instructions.
-    std::function<core::VecId(const Node*, const core::behavior::BaseMechanicalState*)> sceneVectorOf;
+    /// Share the temporary vectors between the values which are not needed at the same time.
+    /// Turning it off uses more memory, but makes the plans easier to read and more parallel.
+    bool reuseTemporaryVectors { true };
 };
 
 /**
- * @brief Compiles statements into a Plan.
+ * @brief Compiles statements into a Plan, in three steps:
  *
- * 1. Emission: each node needed by the statements becomes a few instructions, in the order of
- *    the statements. A node is computed once, until an assignment changes one of its inputs.
- *    Linear combinations (sums and scales) are flattened, and the component methods which add
- *    to their output (addForce, addDForce, addMDx, applyJT, applyDJT) add directly into the
- *    vector of the combination, with their factor, instead of using a vector of their own.
- * 2. Linearizations: before a call using the hidden state of a component (applyJ, addDForce...),
- *    the call preparing this state (apply, addForce...) is repeated if another call of the same
- *    component happened in between.
- * 3. Copies: a value copied into a vector, and not used afterwards, is computed in that vector.
- * 4. Allocation: each temporary vector gets, on each of its states, the first vector of the
- *    state which is free during its life time.
- * 5. Dependencies: the order between the instructions (see dependenciesOf).
+ * 1. Translation: each node of the expressions becomes a few tasks. A node is either computed
+ *    into its own vector, or, if it is a sum or a call of a component adding to its output and
+ *    it is used only once, added directly into the vector of the node using it. See
+ *    Compiler.cpp: the translation of each kind of node is one case of a switch.
+ * 2. Reuse of the temporary vectors (optional).
+ * 3. Dependencies: the order between the tasks (see Dependencies.h).
  */
 SOFA_SIMULATION_EXPRESSION_API Plan compile(const Statements& statements, const CompileOptions& options);
 

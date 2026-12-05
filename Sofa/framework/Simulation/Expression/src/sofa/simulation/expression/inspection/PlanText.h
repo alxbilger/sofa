@@ -27,15 +27,15 @@
 
 /**
  * @file PlanText.h
- * @brief Printing of a plan (see Program::plan): its instructions, and its tasks.
+ * @brief Printing of a plan (see Program::plan): its tasks, and the order between them.
  */
 namespace sofa::simulation::expression
 {
 
-/// The instructions, numbered as in the plan, then the vectors they use.
+/// The tasks, numbered from 1, then the vectors they use.
 SOFA_SIMULATION_EXPRESSION_API std::string toString(const Plan& plan);
 
-/// The instructions as tasks: each one with the tasks it waits for, then the stages (the tasks
+/// The tasks, each one with the tasks it waits for, then the stages (the tasks
 /// of a stage only wait for tasks of the previous stages).
 SOFA_SIMULATION_EXPRESSION_API std::string tasksToString(const Plan& plan);
 

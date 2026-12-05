@@ -24,11 +24,11 @@
 #include <sofa/simulation/expression/Context.h>
 #include <sofa/simulation/expression/impl/Compiler.h>
 #include <sofa/simulation/expression/impl/Plan.h>
+#include <sofa/simulation/expression/impl/VectorStore.h>
 #include <sofa/core/MechanicalParams.h>
 
 #include <map>
 #include <memory>
-#include <optional>
 #include <unordered_map>
 
 namespace sofa::simulation::expression
@@ -44,129 +44,121 @@ class LinearSystem;
  * compiles and allocates nothing. Within one run, each value is computed once; between runs,
  * nothing is cached, except the linearization of operators (see linearize()).
  *
- * Vectors:
+ * Vectors (see impl/VectorStore.h):
  * - a variable of the scene (Context::point, tangent, cotangent) is a vector of the scene;
  * - a variable owned by the program (Context::newPoint...) gets its own vector, zero at first;
- * - the temporary vectors are shared by all the plans of the program: on each state, a plan
- *   uses the first ones, and only during the life of each value.
+ * - the temporary vectors are shared by all the plans of the program.
+ *
+ * Versions: each variable has a version, increased each time it is assigned. A linearization
+ * records the versions of the variables it was computed with: it is still valid while they did
+ * not change.
  */
 class SOFA_SIMULATION_EXPRESSION_API Program
 {
 public:
     explicit Program(const Context& context);
-    ~Program(); ///< frees the vectors
+    ~Program();
 
     Program(const Program&) = delete;
     Program& operator=(const Program&) = delete;
-
-    /// Parameters passed to the components (e.g. dt). The factors are set per call.
-    core::MechanicalParams& mechanicalParams() { return m_mparams; }
 
     /// Runs the statements, in order.
     void run(const Statements& statements);
 
     void assign(const Field& variable, const Field& value); ///< run({assign(variable, value)})
-    SReal evaluate(const Scalar& s);                         ///< run({evaluate(s)}), and its value
-    SReal squaredNorm(const Field& u);                       ///< evaluate(squaredNorm(u))
+    SReal evaluate(const Scalar& scalar);                    ///< run({evaluate(scalar)}), and its value
+    SReal squaredNorm(const Field& field);                   ///< evaluate(squaredNorm(field))
 
-    /// Value of @p s computed by the last run evaluating it.
-    [[nodiscard]] SReal value(const Scalar& s) const;
+    /// The value of the scalar, computed by the last run evaluating it.
+    [[nodiscard]] SReal value(const Scalar& scalar) const;
 
-    /// Runs linearize(op), unless the components and the vectors still hold this linearization:
-    /// a run linearized @p op, and no variable it depends on was assigned since.
-    void linearize(const LinOp& op);
+    /// Runs linearize(linearOperator), unless the components and the vectors still hold this
+    /// linearization: a run linearized it, and no variable it depends on was assigned since.
+    void linearize(const LinearOperator& linearOperator);
 
-    /// out = op(in). Linearizes @p op first if needed.
-    void apply(const LinOp& op, core::MultiVecDerivId in, core::MultiVecDerivId out);
-
-    /// The plan of the statements, e.g. to print it.
-    const Plan& plan(const Statements& statements);
+    /// output = linearOperator(input). Linearizes the operator first if needed.
+    void apply(const LinearOperator& linearOperator, core::MultiVecDerivId input, core::MultiVecDerivId output);
 
     /// The vector of a tangent or cotangent variable.
     core::MultiVecDerivId vectorOf(const Field& variable);
 
-    /// Number of calls of component methods since the construction.
-    [[nodiscard]] std::size_t nbComponentCalls() const { return m_nbComponentCalls; }
+    /// Tells the program that the vector of the variable was written outside of it (e.g. by a
+    /// linear solver). If it is a vector of the scene, it is pushed to the mapped states.
+    void variableWasWritten(const Field& variable);
+
+    /// Parameters passed to the components (e.g. dt). The factors are set for each call.
+    core::MechanicalParams& mechanicalParams() { return m_mechanicalParams; }
+
+    /// The plan of the statements, e.g. to print it.
+    const Plan& plan(const Statements& statements);
+
+    /// The number of calls of component methods since the construction.
+    [[nodiscard]] std::size_t numberOfComponentCalls() const { return m_numberOfComponentCalls; }
 
 private:
     friend class LinearSystem;
 
-    /// A plan, with its vectors.
-    struct Compiled
+    /// A plan, and the vectors it uses.
+    struct PlanWithVectors
     {
         Plan plan;
-        bool allocated { false };
-        std::map<int, sofa::type::vector<core::VecId>> kept; ///< ids of the Kept vectors, per state
-        sofa::type::vector<core::MultiVecCoordId> coords;    ///< ids of the vectors, at this run
-        sofa::type::vector<core::MultiVecDerivId> derivs;
+        bool hasItsVectors { false };
+        std::map<int, sofa::type::vector<core::VecId>> keptVectors; ///< of each Kept vector, on each of its states
+        sofa::type::vector<core::MultiVecCoordId> positionVectors;  ///< of each vector of the plan, at this run
+        sofa::type::vector<core::MultiVecDerivId> derivativeVectors;
         sofa::type::vector<SReal> scalars;
     };
 
-    /// The plan applying an operator: out <- op(seed)
+    /// The plan applying an operator: output <- operator(seed)
     struct Application
     {
-        NodePtr out;
-        std::unique_ptr<Compiled> compiled;
+        NodePtr output;
+        std::unique_ptr<PlanWithVectors> planWithVectors;
     };
 
-    Compiled& compiled(const Statements& statements);
-    Application& application(const LinOp& op);
-    void run(Compiled& c);
-    void execute(const Instruction& i, Compiled& c);
-
-    void allocate(Compiled& c);
-    void resolve(Compiled& c);
-    core::VecId newVector(core::behavior::BaseMechanicalState* state, bool point);
-
-    /// A variable has a new value. If it is a vector of the scene, it is pushed to the mapped states.
-    void written(const Node& variable);
-
-    /// Are the vectors and the components holding what the plan imports from a linearization?
-    bool isReady(const Plan& plan);
-    bool isUpToDate(const Node* n, std::size_t tick);
-
-    struct Binding
+    /// What a linearization left in a component (see ComponentState), and the versions of the
+    /// variables it was computed with.
+    struct RecordedComponentState
     {
-        core::MultiVecCoordId point;
-        core::MultiVecDerivId deriv;
-        bool scene { false }; ///< a vector of the scene: its new values are pushed to the mapped states
+        const Node* preparedFor { nullptr };
+        sofa::type::vector<std::size_t> versions;
     };
-    std::optional<Binding> bindingOf(const Node& variable) const; ///< of a variable not owned by the program
-    CompileOptions compileOptions() const; ///< the bindings of the variables, for the compiler
-    std::pair<core::MultiVecCoordId, core::MultiVecDerivId> ownedVector(const Node& variable);
+
+    /// A value kept by a linearization, and the versions of the variables it was computed with.
+    struct RecordedKeptValue
+    {
+        core::MultiVecCoordId positions;
+        core::MultiVecDerivId derivatives;
+        sofa::type::vector<std::size_t> versions;
+    };
+
+    PlanWithVectors& planWithVectors(const Statements& statements);
+    Application& application(const LinearOperator& linearOperator);
+    CompileOptions compileOptions() const;
+
+    void run(PlanWithVectors& planWithVectors);
+    void findTheVectors(PlanWithVectors& planWithVectors);
+    void execute(const Task& task, PlanWithVectors& planWithVectors);
+    void recordTheResults(const PlanWithVectors& planWithVectors);
+
+    void newVersionOf(const Node& variable);
+    sofa::type::vector<std::size_t> versionsOf(const sofa::type::vector<const Node*>& variables) const;
+    bool holdsTheLinearizationFor(const Plan& application) const;
 
     const Context& m_context;
-    core::MechanicalParams m_mparams;
+    core::MechanicalParams m_mechanicalParams;
+    VectorStore m_vectors;
 
-    std::map<sofa::type::vector<std::tuple<int, const Node*, const Node*>>, std::unique_ptr<Compiled>> m_plans;
+    std::map<sofa::type::vector<std::tuple<int, const Node*, const Node*>>, std::unique_ptr<PlanWithVectors>> m_plans;
     std::map<std::pair<const Node*, const Node*>, Application> m_applications;
 
-    std::map<const Node*, Binding> m_bindings; ///< bindings of the seeds and outputs of apply()
-    std::map<const Node*, std::pair<core::MultiVecCoordId, core::MultiVecDerivId>> m_owned;
-    std::map<std::pair<core::behavior::BaseMechanicalState*, bool>, sofa::type::vector<core::VecId>> m_pool;
-    sofa::type::vector<std::pair<core::behavior::BaseMechanicalState*, core::VecId>> m_allocated;
+    std::unordered_map<const Node*, SReal> m_evaluatedScalars;
 
-    std::map<const Node*, SReal> m_values; ///< of the evaluated scalars
+    std::unordered_map<const Node*, std::size_t> m_versionOf; ///< of each variable assigned at least once
+    std::map<std::pair<const void*, bool>, RecordedComponentState> m_componentStates; ///< (component, geometric stiffness)
+    std::unordered_map<const Node*, RecordedKeptValue> m_keptValues;
 
-    // What the linearizations hold. A tick counts the writes of the variables.
-    struct Held
-    {
-        const Node* node;
-        std::size_t tick;
-    };
-    struct Exported
-    {
-        core::MultiVecCoordId coord;
-        core::MultiVecDerivId deriv;
-        std::size_t tick;
-    };
-    std::size_t m_tick { 0 };
-    std::unordered_map<const Node*, std::size_t> m_writtenAt;   ///< tick of the last write of each variable
-    std::map<std::pair<const void*, char>, Held> m_held;         ///< linearization held by each component
-    std::map<const Node*, Exported> m_exported;                  ///< vectors kept by the linearizations
-    std::unordered_map<const Node*, sofa::type::vector<const Node*>> m_variablesOf;
-
-    std::size_t m_nbComponentCalls { 0 };
+    std::size_t m_numberOfComponentCalls { 0 };
 };
 
 }  // namespace sofa::simulation::expression

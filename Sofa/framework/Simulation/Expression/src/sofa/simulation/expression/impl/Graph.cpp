@@ -35,39 +35,39 @@
 namespace sofa::simulation::expression
 {
 
-const char* toString(Op op)
+const char* toString(Operation operation)
 {
-    switch (op)
+    switch (operation)
     {
-        case Op::Variable: return "Variable";
-        case Op::Zero: return "Zero";
-        case Op::Constant: return "Constant";
-        case Op::Join: return "Join";
-        case Op::Sum: return "Sum";
-        case Op::Scale: return "Scale";
-        case Op::Retract: return "Retract";
-        case Op::Project: return "Project";
-        case Op::SquaredNorm: return "SquaredNorm";
-        case Op::Dot: return "Dot";
-        case Op::Map: return "Map";
-        case Op::Pushforward: return "Pushforward";
-        case Op::Pullback: return "Pullback";
-        case Op::PullbackDerivative: return "PullbackDerivative";
-        case Op::Value: return "Value";
-        case Op::Gradient: return "Gradient";
-        case Op::GradientDerivative: return "GradientDerivative";
-        case Op::MetricProduct: return "MetricProduct";
+        case Operation::Variable: return "Variable";
+        case Operation::Zero: return "Zero";
+        case Operation::Constant: return "Constant";
+        case Operation::Join: return "Join";
+        case Operation::Sum: return "Sum";
+        case Operation::Scale: return "Scale";
+        case Operation::Retract: return "Retract";
+        case Operation::Project: return "Project";
+        case Operation::SquaredNorm: return "SquaredNorm";
+        case Operation::Dot: return "Dot";
+        case Operation::Map: return "Map";
+        case Operation::Pushforward: return "Pushforward";
+        case Operation::Pullback: return "Pullback";
+        case Operation::PullbackDerivative: return "PullbackDerivative";
+        case Operation::Value: return "Value";
+        case Operation::Gradient: return "Gradient";
+        case Operation::GradientDerivative: return "GradientDerivative";
+        case Operation::MetricProduct: return "MetricProduct";
     }
     return "?";
 }
 
 std::string Node::label() const
 {
-    std::string s = toString(op);
+    std::string s = toString(operation);
     if (mapping) s += "[" + mapping->getName() + "]";
     if (scalarFunction) s += "[" + scalarFunction->getName() + "]";
     if (metric) s += "[" + metric->getName() + "]";
-    if (op == Op::Variable) s += "<" + name + ">";
+    if (operation == Operation::Variable) s += "<" + name + ">";
     return s;
 }
 
@@ -96,7 +96,7 @@ StateList statesOf(const type::vector<core::behavior::BaseMechanicalState*>& sta
 /// u = factor * unscaled
 std::pair<SReal, NodePtr> splitScale(const NodePtr& u)
 {
-    if (u->op == Op::Scale) return { u->factor, u->inputs[0] };
+    if (u->operation == Operation::Scale) return { u->factor, u->inputs[0] };
     return { 1, u };
 }
 
@@ -115,7 +115,7 @@ StateList unionOf(const StateList& a, const StateList& b)
 
 NodePtr Graph::make(Node&& node)
 {
-    Key key { node.op, node.space, nullptr, {}, node.states, node.factor, node.factor2, node.name };
+    Key key { node.operation, node.space, nullptr, {}, node.states, node.factor, node.secondFactor, node.name };
     key.component = node.mapping ? static_cast<const void*>(node.mapping)
                   : node.scalarFunction ? static_cast<const void*>(node.scalarFunction)
                                         : static_cast<const void*>(node.metric);
@@ -132,7 +132,7 @@ NodePtr Graph::make(Node&& node)
 NodePtr Graph::variable(Space space, const StateList& states, const std::string& name)
 {
     Node n;
-    n.op = Op::Variable;
+    n.operation = Operation::Variable;
     n.space = space;
     n.states = sorted(states);
     n.name = name;
@@ -148,7 +148,7 @@ NodePtr Graph::zero(Space space, const StateList& states)
 {
     if (space == Space::Scalar) return constant(0);
     Node n;
-    n.op = Op::Zero;
+    n.operation = Operation::Zero;
     n.space = space;
     n.states = sorted(states);
     return make(std::move(n));
@@ -157,7 +157,7 @@ NodePtr Graph::zero(Space space, const StateList& states)
 NodePtr Graph::constant(SReal value)
 {
     Node n;
-    n.op = Op::Constant;
+    n.operation = Operation::Constant;
     n.factor = value;
     return make(std::move(n));
 }
@@ -167,7 +167,7 @@ NodePtr Graph::join(const type::vector<NodePtr>& pieces)
     if (pieces.size() == 1) return pieces.front();
 
     Node n;
-    n.op = Op::Join;
+    n.operation = Operation::Join;
     n.space = pieces.at(0)->space;
     for (const auto& p : pieces)
     {
@@ -202,7 +202,7 @@ type::vector<NodePtr> Graph::collectLikeTerms(const type::vector<NodePtr>& terms
     using Kind = std::pair<const Node*, const Node*>;
     const auto kindOf = [](const NodePtr& n) -> Kind
     {
-        if (n->op == Op::GradientDerivative) return { n->linearization.get(), n->inputs[2].get() };
+        if (n->operation == Operation::GradientDerivative) return { n->linearization.get(), n->inputs[2].get() };
         return { n.get(), nullptr };
     };
 
@@ -218,7 +218,7 @@ type::vector<NodePtr> Graph::collectLikeTerms(const type::vector<NodePtr>& terms
     {
         const NodePtr& u = splitScale(n).second;
         if (u->isZero()) return;
-        if (u->op != Op::Sum) kinds.insert(kindOf(u));
+        if (u->operation != Operation::Sum) kinds.insert(kindOf(u));
         else for (const auto& i : u->inputs) kindsIn(i, kinds);
     };
 
@@ -237,7 +237,7 @@ type::vector<NodePtr> Graph::collectLikeTerms(const type::vector<NodePtr>& terms
         {
             const Term t = flat[k];
             const auto shared = [&](const Kind& kind) { return count[kind] > 1; };
-            if (t.node->op != Op::Sum || std::none_of(kinds[k].begin(), kinds[k].end(), shared)) continue;
+            if (t.node->operation != Operation::Sum || std::none_of(kinds[k].begin(), kinds[k].end(), shared)) continue;
             flat.erase(flat.begin() + k);
             for (const auto& i : t.node->inputs)
             {
@@ -266,7 +266,7 @@ type::vector<NodePtr> Graph::collectLikeTerms(const type::vector<NodePtr>& terms
         if (group == groups.end()) group = groups.insert(groups.end(), Group { kind, t.node });
         group->coef += t.coef;
         group->a += t.coef * t.node->factor;
-        group->b += t.coef * t.node->factor2;
+        group->b += t.coef * t.node->secondFactor;
         ++group->size;
     }
 
@@ -274,7 +274,7 @@ type::vector<NodePtr> Graph::collectLikeTerms(const type::vector<NodePtr>& terms
     for (const auto& g : groups)
     {
         NodePtr term;
-        if (g.node->op == Op::GradientDerivative && g.size > 1)
+        if (g.node->operation == Operation::GradientDerivative && g.size > 1)
         {
             const auto& in = g.node->inputs;
             term = gradientDerivative(g.node->scalarFunction, in[0], in[1], in[2], g.a, g.b);
@@ -304,7 +304,7 @@ NodePtr Graph::sum(const type::vector<NodePtr>& terms)
     SReal constant = 0;
     for (const auto& t : terms)
     {
-        if (t->op == Op::Constant) constant += t->factor;
+        if (t->operation == Operation::Constant) constant += t->factor;
         else if (!t->isZero()) kept.push_back(t);
     }
     if (constant != 0) kept.push_back(this->constant(constant));
@@ -333,7 +333,7 @@ NodePtr Graph::sum(const type::vector<NodePtr>& terms)
     if (kept.size() == 1) return kept.front();
 
     Node n;
-    n.op = Op::Sum;
+    n.operation = Operation::Sum;
     n.space = space;
     n.states = domain;
     n.inputs = kept;
@@ -345,11 +345,11 @@ NodePtr Graph::scale(SReal factor, const NodePtr& u)
 {
     if (factor == 1 || u->isZero()) return u;
     if (factor == 0) return zero(u->space, u->states);
-    if (u->op == Op::Constant) return constant(factor * u->factor);
-    if (u->op == Op::Scale) return scale(factor * u->factor, u->inputs[0]);
+    if (u->operation == Operation::Constant) return constant(factor * u->factor);
+    if (u->operation == Operation::Scale) return scale(factor * u->factor, u->inputs[0]);
 
     Node n;
-    n.op = Op::Scale;
+    n.operation = Operation::Scale;
     n.space = u->space;
     n.states = u->states;
     n.inputs.assign({ u });
@@ -366,7 +366,7 @@ NodePtr Graph::retract(const NodePtr& x, const NodePtr& t)
     if (t->isZero()) return x;
 
     Node n;
-    n.op = Op::Retract;
+    n.operation = Operation::Retract;
     n.space = Space::Point;
     n.states = x->states;
     n.inputs.assign({ x, t });
@@ -375,11 +375,11 @@ NodePtr Graph::retract(const NodePtr& x, const NodePtr& t)
 
 NodePtr Graph::project(const NodePtr& u)
 {
-    if (u->isZero() || u->op == Op::Project) return u; // P 0 = 0, P P = P
+    if (u->isZero() || u->operation == Operation::Project) return u; // P 0 = 0, P P = P
     const auto [a, unscaled] = splitScale(u);
 
     Node n;
-    n.op = Op::Project;
+    n.operation = Operation::Project;
     n.space = u->space;
     n.states = u->states;
     n.inputs.assign({ unscaled });
@@ -395,7 +395,7 @@ NodePtr Graph::squaredNorm(const NodePtr& u)
     if (u->isZero()) return constant(0);
 
     Node n;
-    n.op = Op::SquaredNorm;
+    n.operation = Operation::SquaredNorm;
     n.inputs.assign({ u });
     return make(std::move(n));
 }
@@ -412,7 +412,7 @@ NodePtr Graph::dot(const NodePtr& c, const NodePtr& t)
     const auto [b, tu] = splitScale(t);
 
     Node n;
-    n.op = Op::Dot;
+    n.operation = Operation::Dot;
     n.inputs.assign({ cu, tu });
     return scale(a * b, make(std::move(n)));
 }
@@ -420,7 +420,7 @@ NodePtr Graph::dot(const NodePtr& c, const NodePtr& t)
 NodePtr Graph::map(core::BaseMapping* phi, const NodePtr& x)
 {
     Node n;
-    n.op = Op::Map;
+    n.operation = Operation::Map;
     n.space = Space::Point;
     n.mapping = phi;
     n.inputs.assign({ x });
@@ -434,7 +434,7 @@ NodePtr Graph::pushforward(core::BaseMapping* phi, const NodePtr& x, const NodeP
     const auto [a, unscaled] = splitScale(t);
 
     Node n;
-    n.op = Op::Pushforward;
+    n.operation = Operation::Pushforward;
     n.space = Space::Tangent;
     n.mapping = phi;
     n.inputs.assign({ x, unscaled });
@@ -449,7 +449,7 @@ NodePtr Graph::pullback(core::BaseMapping* phi, const NodePtr& x, const NodePtr&
     const auto [a, unscaled] = splitScale(c);
 
     Node n;
-    n.op = Op::Pullback;
+    n.operation = Operation::Pullback;
     n.space = Space::Cotangent;
     n.mapping = phi;
     n.inputs.assign({ x, unscaled });
@@ -465,7 +465,7 @@ NodePtr Graph::pullbackDerivative(core::BaseMapping* phi, const NodePtr& x, cons
     const auto [b, tu] = splitScale(t);
 
     Node n;
-    n.op = Op::PullbackDerivative;
+    n.operation = Operation::PullbackDerivative;
     n.space = Space::Cotangent;
     n.mapping = phi;
     n.inputs.assign({ x, cu, tu });
@@ -477,7 +477,7 @@ NodePtr Graph::pullbackDerivative(core::BaseMapping* phi, const NodePtr& x, cons
 NodePtr Graph::value(core::behavior::BaseForceField* psi, const NodePtr& y, const NodePtr& r)
 {
     Node n;
-    n.op = Op::Value;
+    n.operation = Operation::Value;
     n.scalarFunction = psi;
     n.inputs.assign({ y, r });
     return make(std::move(n));
@@ -486,7 +486,7 @@ NodePtr Graph::value(core::behavior::BaseForceField* psi, const NodePtr& y, cons
 NodePtr Graph::gradient(core::behavior::BaseForceField* psi, const NodePtr& y, const NodePtr& r)
 {
     Node n;
-    n.op = Op::Gradient;
+    n.operation = Operation::Gradient;
     n.space = Space::Cotangent;
     n.scalarFunction = psi;
     n.inputs.assign({ y, r });
@@ -501,13 +501,13 @@ NodePtr Graph::gradientDerivative(core::behavior::BaseForceField* psi, const Nod
     const auto [s, unscaled] = splitScale(t);
 
     Node n;
-    n.op = Op::GradientDerivative;
+    n.operation = Operation::GradientDerivative;
     n.space = Space::Cotangent;
     n.scalarFunction = psi;
     n.inputs.assign({ y, r, unscaled });
     n.states = statesOf(psi);
     n.factor = a;
-    n.factor2 = b;
+    n.secondFactor = b;
     n.linearization = gradient(psi, y, r);
     return scale(s, make(std::move(n)));
 }
@@ -518,7 +518,7 @@ NodePtr Graph::metricProduct(core::behavior::BaseMass* mu, const NodePtr& y, con
     const auto [s, unscaled] = splitScale(t);
 
     Node n;
-    n.op = Op::MetricProduct;
+    n.operation = Operation::MetricProduct;
     n.space = Space::Cotangent;
     n.metric = mu;
     n.inputs.assign({ y, unscaled });
@@ -540,26 +540,26 @@ NodePtr Graph::substitute(const NodePtr& root, const std::map<const Node*, NodeP
         NodePtr result = n;
         if (in != n->inputs)
         {
-            switch (n->op)
+            switch (n->operation)
             {
-                case Op::Variable: case Op::Zero: case Op::Constant: break;
-                case Op::Join: result = join(in); break;
-                case Op::Sum: result = sum(in); break;
-                case Op::Scale: result = scale(n->factor, in[0]); break;
-                case Op::Retract: result = retract(in[0], in[1]); break;
-                case Op::Project: result = project(in[0]); break;
-                case Op::SquaredNorm: result = squaredNorm(in[0]); break;
-                case Op::Dot: result = dot(in[0], in[1]); break;
-                case Op::Map: result = map(n->mapping, in[0]); break;
-                case Op::Pushforward: result = pushforward(n->mapping, in[0], in[1]); break;
-                case Op::Pullback: result = pullback(n->mapping, in[0], in[1]); break;
-                case Op::PullbackDerivative: result = pullbackDerivative(n->mapping, in[0], in[1], in[2]); break;
-                case Op::Value: result = value(n->scalarFunction, in[0], in[1]); break;
-                case Op::Gradient: result = gradient(n->scalarFunction, in[0], in[1]); break;
-                case Op::GradientDerivative:
-                    result = gradientDerivative(n->scalarFunction, in[0], in[1], in[2], n->factor, n->factor2);
+                case Operation::Variable: case Operation::Zero: case Operation::Constant: break;
+                case Operation::Join: result = join(in); break;
+                case Operation::Sum: result = sum(in); break;
+                case Operation::Scale: result = scale(n->factor, in[0]); break;
+                case Operation::Retract: result = retract(in[0], in[1]); break;
+                case Operation::Project: result = project(in[0]); break;
+                case Operation::SquaredNorm: result = squaredNorm(in[0]); break;
+                case Operation::Dot: result = dot(in[0], in[1]); break;
+                case Operation::Map: result = map(n->mapping, in[0]); break;
+                case Operation::Pushforward: result = pushforward(n->mapping, in[0], in[1]); break;
+                case Operation::Pullback: result = pullback(n->mapping, in[0], in[1]); break;
+                case Operation::PullbackDerivative: result = pullbackDerivative(n->mapping, in[0], in[1], in[2]); break;
+                case Operation::Value: result = value(n->scalarFunction, in[0], in[1]); break;
+                case Operation::Gradient: result = gradient(n->scalarFunction, in[0], in[1]); break;
+                case Operation::GradientDerivative:
+                    result = gradientDerivative(n->scalarFunction, in[0], in[1], in[2], n->factor, n->secondFactor);
                     break;
-                case Op::MetricProduct: result = metricProduct(n->metric, in[0], in[1]); break;
+                case Operation::MetricProduct: result = metricProduct(n->metric, in[0], in[1]); break;
             }
         }
         return done[n.get()] = result;

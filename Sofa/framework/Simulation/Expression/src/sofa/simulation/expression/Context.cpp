@@ -223,7 +223,7 @@ NodePtr Context::pullbackToRoot(const PerState& pointOf, const type::vector<Node
     return g.sum(onRoot);
 }
 
-LinOp Context::metric(const Field& x)
+LinearOperator Context::metric(const Field& x)
 {
     auto& g = *m_graph;
     const auto seed = g.freshVariable(Space::Tangent, m_rootStates, "dt");

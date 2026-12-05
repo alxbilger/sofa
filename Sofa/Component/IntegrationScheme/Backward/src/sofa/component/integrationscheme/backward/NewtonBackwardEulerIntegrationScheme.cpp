@@ -44,7 +44,7 @@ struct NewtonBackwardEulerIntegrationScheme::Model
     expr::Field x, v, f;            // state of the scene: point, unknown velocity, force
     expr::Field x0, v0, dv, b;      // owned by the program
     expr::Field xOfV, force, rhs;
-    expr::LinOp A;
+    expr::LinearOperator A;
     std::unique_ptr<expr::LinearSystem> system;
     std::string formulas; ///< human-readable residual and operator
 

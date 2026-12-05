@@ -61,7 +61,7 @@ FormulaWriter::FormulaWriter(const type::vector<NodePtr>& roots, Naming naming,
     const auto order = topologicalOrder(roots, naming == Naming::All);
     for (const Node* n : order)
     {
-        if (n->op == Op::Variable) m_used.insert(variableName(*n));
+        if (n->operation == Operation::Variable) m_used.insert(variableName(*n));
         for (const auto& i : n->inputs) ++m_uses[i.get()];
     }
     for (const Node* n : order)
@@ -85,7 +85,7 @@ std::string FormulaWriter::definition(const Node& n)
 std::string FormulaWriter::nameOrFormula(const Node& n)
 {
     if (const auto* name = nameOf(&n)) return *name;
-    if (n.op == Op::Variable) return variableName(n);
+    if (n.operation == Operation::Variable) return variableName(n);
     return definition(n);
 }
 
@@ -135,34 +135,34 @@ void FormulaWriter::nameIfNeeded(const Node& n)
         return unique(prefix + std::to_string(++m_counters[prefix]));
     };
 
-    switch (n.op)
+    switch (n.operation)
     {
-        case Op::Variable: case Op::Constant:
+        case Operation::Variable: case Operation::Constant:
             return; // printed by their name, or their value
-        case Op::Zero:
+        case Operation::Zero:
             if (m_naming == Naming::All) // a vector in the execution
             {
                 const auto state = singleState();
                 m_names[&n] = state.empty() ? bySpace() : unique("zero_" + state);
             }
             return;
-        case Op::Map:
+        case Operation::Map:
         {
             const auto state = singleState();
             m_names[&n] = state.empty() ? bySpace() : unique(state);
             return;
         }
-        case Op::Pushforward:
+        case Operation::Pushforward:
         {
             const Node* t = n.inputs[1].get();
             std::string base;
-            if (t->op == Op::Variable) base = variableName(*t);
+            if (t->operation == Operation::Variable) base = variableName(*t);
             else if (const auto* tn = nameOf(t)) base = *tn;
             const auto state = singleState();
             m_names[&n] = (base.empty() || state.empty()) ? bySpace() : unique(base + "_" + state);
             return;
         }
-        case Op::Gradient:
+        case Operation::Gradient:
             if (m_naming == Naming::All || m_uses[&n] >= 2)
                 m_names[&n] = unique("g_" + componentName(n.scalarFunction));
             return;
@@ -174,7 +174,7 @@ void FormulaWriter::nameIfNeeded(const Node& n)
     {
         m_names[&n] = bySpace();
     }
-    else if (m_uses[&n] >= 2 && n.op != Op::Scale && n.op != Op::Join)
+    else if (m_uses[&n] >= 2 && n.operation != Operation::Scale && n.operation != Operation::Join)
     {
         m_names[&n] = bySpace(); // shared sub-expression
     }
@@ -183,7 +183,7 @@ void FormulaWriter::nameIfNeeded(const Node& n)
 std::string FormulaWriter::ref(const NodePtr& input, Precedence minPrecedence)
 {
     if (const auto* name = nameOf(input.get())) return *name;
-    if (input->op == Op::Variable) return variableName(*input);
+    if (input->operation == Operation::Variable) return variableName(*input);
     const auto [text, precedence] = expression(*input);
     return precedence < minPrecedence ? "(" + text + ")" : text;
 }
@@ -200,25 +200,25 @@ std::pair<std::string, FormulaWriter::Precedence> FormulaWriter::expression(cons
     const auto mapping = [&] { return componentName(n.mapping); };
     const auto psi = [&] { return componentName(n.scalarFunction); };
 
-    switch (n.op)
+    switch (n.operation)
     {
-        case Op::Variable: return { variableName(n), Atom };
-        case Op::Zero: return { "0", Atom };
-        case Op::Constant: return { number(n.factor), Atom };
+        case Operation::Variable: return { variableName(n), Atom };
+        case Operation::Zero: return { "0", Atom };
+        case Operation::Constant: return { number(n.factor), Atom };
 
-        case Op::Join:
+        case Operation::Join:
         {
             std::string s = "join(";
             for (std::size_t i = 0; i < n.inputs.size(); ++i) s += (i ? ", " : "") + ref(n.inputs[i], Sum);
             return { s + ")", Atom };
         }
-        case Op::Sum:
+        case Operation::Sum:
         {
             std::string s;
             for (std::size_t i = 0; i < n.inputs.size(); ++i)
             {
                 const auto& term = n.inputs[i];
-                const bool negative = term->op == Op::Scale && term->factor < 0 && !nameOf(term.get());
+                const bool negative = term->operation == Operation::Scale && term->factor < 0 && !nameOf(term.get());
                 std::string t;
                 if (negative)
                 {
@@ -233,45 +233,45 @@ std::pair<std::string, FormulaWriter::Precedence> FormulaWriter::expression(cons
             }
             return { s, Sum };
         }
-        case Op::Scale:
+        case Operation::Scale:
             if (n.factor == -1) return { "-" + ref(n.inputs[0], Product), Product };
             return { number(n.factor) + "*" + ref(n.inputs[0], Product), Product };
-        case Op::Retract:
+        case Operation::Retract:
             return { ref(n.inputs[0], Product) + " (+) " + ref(n.inputs[1], Product), Sum };
-        case Op::Project:
+        case Operation::Project:
             return { "P " + ref(n.inputs[0], Application), Application };
-        case Op::SquaredNorm:
+        case Operation::SquaredNorm:
             return { "|" + ref(n.inputs[0], Sum) + "|^2", Atom };
-        case Op::Dot:
+        case Operation::Dot:
             return { "<" + ref(n.inputs[0], Sum) + ", " + ref(n.inputs[1], Sum) + ">", Atom };
 
-        case Op::Map:
+        case Operation::Map:
             return { mapping() + "(" + ref(n.inputs[0], Sum) + ")", Atom };
-        case Op::Pushforward:
+        case Operation::Pushforward:
             return { "J_" + mapping() + "(" + ref(n.inputs[0], Sum) + ") " + ref(n.inputs[1], Application), Application };
-        case Op::Pullback:
+        case Operation::Pullback:
             return { "J_" + mapping() + "(" + ref(n.inputs[0], Sum) + ")^T " + ref(n.inputs[1], Application), Application };
-        case Op::PullbackDerivative:
+        case Operation::PullbackDerivative:
             return { "dJ_" + mapping() + "(" + ref(n.inputs[0], Sum) + ")^T[" + ref(n.inputs[1], Sum) + "] "
                      + ref(n.inputs[2], Application), Application };
 
-        case Op::Value:
+        case Operation::Value:
             return { psi() + "(" + arguments(n) + ")", Atom };
-        case Op::Gradient:
+        case Operation::Gradient:
             return { "grad " + psi() + "(" + arguments(n) + ")", Atom };
-        case Op::GradientDerivative:
+        case Operation::GradientDerivative:
         {
-            std::string op;
-            if (n.factor == 1 && n.factor2 == 0) op = "hess ";
-            else if (n.factor == 0 && n.factor2 == 1) op = "d_r grad ";
+            std::string operatorName;
+            if (n.factor == 1 && n.secondFactor == 0) operatorName = "hess ";
+            else if (n.factor == 0 && n.secondFactor == 1) operatorName = "d_r grad ";
             else
             {
                 const auto times = [](SReal f) { return f == 1 ? std::string() : number(f) + "*"; };
-                op = "(" + times(n.factor) + "hess + " + times(n.factor2) + "d_r grad) ";
+                operatorName = "(" + times(n.factor) + "hess + " + times(n.secondFactor) + "d_r grad) ";
             }
-            return { op + psi() + "(" + arguments(n) + ") " + ref(n.inputs[2], Application), Application };
+            return { operatorName + psi() + "(" + arguments(n) + ") " + ref(n.inputs[2], Application), Application };
         }
-        case Op::MetricProduct:
+        case Operation::MetricProduct:
             return { "M_" + componentName(n.metric) + "(" + ref(n.inputs[0], Sum) + ") " + ref(n.inputs[1], Application), Application };
     }
     return { "?", Atom };
@@ -287,11 +287,11 @@ std::string formula(const Field& f, const std::string& name)
     return FormulaWriter({ f.node() }, FormulaWriter::Naming::Shared).print(*f.node(), name);
 }
 
-std::string formula(const LinOp& op, const std::string& name)
+std::string formula(const LinearOperator& linearOperator, const std::string& name)
 {
-    const std::string lhs = name + "(" + (op.seed() ? FormulaWriter::variableName(*op.seed()) : std::string("t")) + ")";
-    if (op.isZero()) return lhs + " = 0\n";
-    return FormulaWriter({ op.output() }, FormulaWriter::Naming::Shared).print(*op.output(), lhs);
+    const std::string lhs = name + "(" + (linearOperator.seed() ? FormulaWriter::variableName(*linearOperator.seed()) : std::string("t")) + ")";
+    if (linearOperator.isZero()) return lhs + " = 0\n";
+    return FormulaWriter({ linearOperator.output() }, FormulaWriter::Naming::Shared).print(*linearOperator.output(), lhs);
 }
 
 }  // namespace sofa::simulation::expression

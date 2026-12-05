@@ -102,19 +102,19 @@ Scalar substitute(const Scalar& e, const Field& what, const Field& by)
     return { g, g->substitute(e.node(), { { what.node().get(), by.node() } }) };
 }
 
-LinOp substitute(const LinOp& op, const Field& what, const Field& by)
+LinearOperator substitute(const LinearOperator& linearOperator, const Field& what, const Field& by)
 {
-    if (op.isZero()) return op;
-    return { op.graph(), op.seed(), op.graph()->substitute(op.output(), { { what.node().get(), by.node() } }) };
+    if (linearOperator.isZero()) return linearOperator;
+    return { linearOperator.graph(), linearOperator.seed(), linearOperator.graph()->substitute(linearOperator.output(), { { what.node().get(), by.node() } }) };
 }
 
-Field LinOp::operator()(const Field& t) const
+Field LinearOperator::operator()(const Field& t) const
 {
     if (isZero()) return { t.graph(), t.graph()->zero(Space::Cotangent, m_output ? m_output->states : t.node()->states) };
     return { m_graph, m_graph->substitute(m_output, { { m_seed.get(), t.node() } }) };
 }
 
-LinOp operator+(const LinOp& a, const LinOp& b)
+LinearOperator operator+(const LinearOperator& a, const LinearOperator& b)
 {
     if (a.isZero()) return b;
     if (b.isZero()) return a;
@@ -126,13 +126,13 @@ LinOp operator+(const LinOp& a, const LinOp& b)
     return { a.graph(), seed, g.sum({ oa, ob }) };
 }
 
-LinOp operator-(const LinOp& a, const LinOp& b) { return a + (-1 * b); }
-LinOp operator-(const LinOp& a) { return -1 * a; }
+LinearOperator operator-(const LinearOperator& a, const LinearOperator& b) { return a + (-1 * b); }
+LinearOperator operator-(const LinearOperator& a) { return -1 * a; }
 
-LinOp operator*(SReal a, const LinOp& op)
+LinearOperator operator*(SReal a, const LinearOperator& linearOperator)
 {
-    if (op.isZero()) return op;
-    return { op.graph(), op.seed(), op.graph()->scale(a, op.output()) };
+    if (linearOperator.isZero()) return linearOperator;
+    return { linearOperator.graph(), linearOperator.seed(), linearOperator.graph()->scale(a, linearOperator.output()) };
 }
 
 }  // namespace sofa::simulation::expression

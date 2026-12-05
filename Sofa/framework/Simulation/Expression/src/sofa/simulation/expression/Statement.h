@@ -56,6 +56,6 @@ SOFA_SIMULATION_EXPRESSION_API Statement evaluate(const Scalar& s);
  * operator is linearized (e.g. addForce before addDForce), and keeps the vectors that its
  * application reads. Program::apply and LinearSystem then reuse this linearization.
  */
-SOFA_SIMULATION_EXPRESSION_API Statement linearize(const LinOp& op);
+SOFA_SIMULATION_EXPRESSION_API Statement linearize(const LinearOperator& linearOperator);
 
 }  // namespace sofa::simulation::expression
