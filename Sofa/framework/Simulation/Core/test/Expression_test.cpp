@@ -310,6 +310,85 @@ TEST_F(ExpressionTest, PlanThroughAMapping)
         "  16 instructions, 9 component calls, 6 temporary vectors (x: 2, y: 4)\n");
 }
 
+TEST_F(ExpressionTest, TasksThroughAMapping)
+{
+    expr::Context ctx(mappingGraph);
+    const auto x = ctx.point();
+    const auto v = ctx.tangent("v");
+    const auto f = ctx.cotangent("f");
+    const auto H = expr::grad(expr::grad(ctx.potential(x), x), x);
+
+    expr::Program program(ctx);
+    const auto& plan = program.plan({ expr::assign(f, H(v)) });
+    EXPECT_EQ(plan.tasksToString(),
+        "f <- J_phi(x)^T hess psi2(y) v_y + dJ_phi(x)^T[grad psi2(y)] v + hess psi1(x) v\n"
+        "  where\n"
+        "    y   = phi(x)\n"
+        "    v_y = J_phi(x) v\n"
+        "    1. phi.apply(out: y, in: x)\n"
+        "    2. resetVec(zero_y)\n"
+        "    3. resetVec(g_psi2)\n"
+        "    4. psi2.addForce(f: g_psi2, x: y, v: zero_y)                                   after 1, 2, 3\n"
+        "    5. vOp(g_psi2 = -g_psi2)                                                       after 4\n"
+        "    6. phi.applyJ(out: v_y, in: v)                                                 after 1\n"
+        "    7. resetVec(c1)\n"
+        "    8. psi2.addDForce(df: c1, dx: v_y, x: y, v: zero_y, kFactor: -1, bFactor: 0)   after 4, 6, 7\n"
+        "    9. phi.updateK(childForce: g_psi2)                                             after 5, 6\n"
+        "   10. resetVec(g_psi1)\n"
+        "   11. resetVec(zero_x)\n"
+        "   12. psi1.addForce(f: g_psi1, x: x, v: zero_x)                                   after 10, 11\n"
+        "   13. resetVec(f)\n"
+        "   14. phi.applyJT(out: f, in: c1)                                                 after 8, 9, 13\n"
+        "   15. phi.applyDJT(out: f, childForce: g_psi2, dx: v, kFactor: 1)                 after 14\n"
+        "   16. psi1.addDForce(df: f, dx: v, x: x, v: zero_x, kFactor: -1, bFactor: 0)      after 12, 15\n"
+        "  16 tasks in 7 stages:\n"
+        "    stage 1: 1, 2, 3, 7, 10, 11, 13\n"
+        "    stage 2: 4, 6, 12\n"
+        "    stage 3: 5, 8\n"
+        "    stage 4: 9\n"
+        "    stage 5: 14\n"
+        "    stage 6: 15\n"
+        "    stage 7: 16\n");
+    EXPECT_EQ(plan.toDot(),
+        "digraph plan {\n"
+        "  node [shape=box, fontname=\"monospace\"];\n"
+        "  t1 [label=\"1. phi.apply(out: y, in: x)\", style=bold];\n"
+        "  t2 [label=\"2. resetVec(zero_y)\"];\n"
+        "  t3 [label=\"3. resetVec(g_psi2)\"];\n"
+        "  t4 [label=\"4. psi2.addForce(f: g_psi2, x: y, v: zero_y)\", style=bold];\n"
+        "  t5 [label=\"5. vOp(g_psi2 = -g_psi2)\"];\n"
+        "  t6 [label=\"6. phi.applyJ(out: v_y, in: v)\", style=bold];\n"
+        "  t7 [label=\"7. resetVec(c1)\"];\n"
+        "  t8 [label=\"8. psi2.addDForce(df: c1, dx: v_y, x: y, v: zero_y, kFactor: -1, bFactor: 0)\", style=bold];\n"
+        "  t9 [label=\"9. phi.updateK(childForce: g_psi2)\", style=bold];\n"
+        "  t10 [label=\"10. resetVec(g_psi1)\"];\n"
+        "  t11 [label=\"11. resetVec(zero_x)\"];\n"
+        "  t12 [label=\"12. psi1.addForce(f: g_psi1, x: x, v: zero_x)\", style=bold];\n"
+        "  t13 [label=\"13. resetVec(f)\"];\n"
+        "  t14 [label=\"14. phi.applyJT(out: f, in: c1)\", style=bold];\n"
+        "  t15 [label=\"15. phi.applyDJT(out: f, childForce: g_psi2, dx: v, kFactor: 1)\", style=bold];\n"
+        "  t16 [label=\"16. psi1.addDForce(df: f, dx: v, x: x, v: zero_x, kFactor: -1, bFactor: 0)\", style=bold];\n"
+        "  t1 -> t4;\n"
+        "  t2 -> t4;\n"
+        "  t3 -> t4;\n"
+        "  t4 -> t5;\n"
+        "  t1 -> t6;\n"
+        "  t4 -> t8;\n"
+        "  t6 -> t8;\n"
+        "  t7 -> t8;\n"
+        "  t5 -> t9;\n"
+        "  t6 -> t9;\n"
+        "  t10 -> t12;\n"
+        "  t11 -> t12;\n"
+        "  t8 -> t14;\n"
+        "  t9 -> t14;\n"
+        "  t13 -> t14;\n"
+        "  t14 -> t15;\n"
+        "  t12 -> t16;\n"
+        "  t15 -> t16;\n"
+        "}\n");
+}
+
 TEST_F(ExpressionTest, VectorsAreAllocatedOnlyOnTheStatesOfTheirValue)
 {
     // number of tangent/cotangent vectors allocated in a state (they are allocated contiguously)

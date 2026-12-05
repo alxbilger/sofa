@@ -603,6 +603,45 @@ TEST_F(ExpressionBasics, TwoWaysToPrintAnExpression)
         "  4 instructions, 2 component calls, 1 temporary vector (x: 1)\n");
 }
 
+TEST_F(ExpressionBasics, TasksAddingIntoTheSameVector)
+{
+    expr::Context ctx(mappingGraph);
+    const auto x = ctx.point();
+    const auto f = ctx.cotangent("f");
+    const auto g = expr::grad(ctx.potential(x), x);
+    expr::Program program(ctx);
+    EXPECT_EQ(program.plan({ expr::assign(f, -g) }).tasksToString(),
+        "f <- -(grad mass(x) + grad psi(x))\n"
+        "    1. resetVec(zero_x)\n"
+        "    2. resetVec(f)\n"
+        "    3. mass.addForce(f: f, x: x, v: zero_x)   after 1, 2\n"
+        "    4. psi.addForce(f: f, x: x, v: zero_x)    after 3\n"
+        "  4 tasks in 3 stages:\n"
+        "    stage 1: 1, 2\n"
+        "    stage 2: 3\n"
+        "    stage 3: 4\n");
+}
+
+TEST_F(ExpressionBasics, TasksOfVariablesSharingAVector)
+{
+    expr::Context ctx(mappingGraph);
+    const auto velocity = ctx.tangent("velocity");
+    const auto v = ctx.tangent("v");  // bound to the same vector of the scene as velocity
+    const auto v0 = ctx.newTangent("v0");
+    const auto w = ctx.newTangent("w");
+    expr::Program program(ctx);
+    EXPECT_EQ(program.plan({ expr::assign(v0, velocity), expr::assign(v, 2 * w) }).tasksToString(),
+        "v0 <- velocity\n"
+        "v <- 2*w\n"
+        "    1. vOp(v0 = velocity)\n"
+        "    2. vOp(v = 2*w)                          after 1\n"
+        "    3. propagate(v)   to the mapped states   after 2\n"
+        "  3 tasks in 3 stages:\n"
+        "    stage 1: 1\n"
+        "    stage 2: 2\n"
+        "    stage 3: 3\n");
+}
+
 TEST_F(ExpressionBasics, FormulaOfABackwardEulerStep)
 {
     // The residual of a backward Euler step and the Newton operator derived from it

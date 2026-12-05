@@ -252,6 +252,7 @@ set(SOURCE_FILES
 
     ${SRC_ROOT}/expression/Compiler.cpp
     ${SRC_ROOT}/expression/Context.cpp
+    ${SRC_ROOT}/expression/Dependencies.cpp
     ${SRC_ROOT}/expression/Differentiation.cpp
     ${SRC_ROOT}/expression/Expression.cpp
     ${SRC_ROOT}/expression/Formula.cpp

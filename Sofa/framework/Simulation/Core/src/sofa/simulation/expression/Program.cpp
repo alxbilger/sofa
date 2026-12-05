@@ -65,12 +65,23 @@ Program::Compiled& Program::compiled(const Statements& statements)
     auto& c = m_plans[key];
     if (!c)
     {
-        CompileOptions options;
-        options.isSceneVariable = [this](const Node* v) { const auto b = bindingOf(*v); return b && b->scene; };
         c = std::make_unique<Compiled>();
-        c->plan = compile(statements, options);
+        c->plan = compile(statements, compileOptions());
     }
     return *c;
+}
+
+CompileOptions Program::compileOptions() const
+{
+    CompileOptions options;
+    options.isSceneVariable = [this](const Node* v) { const auto b = bindingOf(*v); return b && b->scene; };
+    options.sceneVectorOf = [this](const Node* v, const core::behavior::BaseMechanicalState* state)
+    {
+        const auto b = bindingOf(*v);
+        if (!b || !b->scene) return core::VecId::null();
+        return v->space == Space::Point ? core::VecId(b->point.getId(state)) : core::VecId(b->deriv.getId(state));
+    };
+    return options;
 }
 
 const Plan& Program::plan(const Statements& statements)
@@ -121,7 +132,7 @@ Program::Application& Program::application(const LinOp& op)
         m_bindings[op.seed().get()] = {};
         m_bindings[a.out.get()] = {};
 
-        CompileOptions options;
+        CompileOptions options = compileOptions();
         options.appliedSeed = op.seed().get();
         a.compiled = std::make_unique<Compiled>();
         a.compiled->plan = compile({ { Statement::Kind::Assign, a.out, op.output() } }, options);

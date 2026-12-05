@@ -22,6 +22,7 @@
 #pragma once
 
 #include <sofa/simulation/expression/Context.h>
+#include <sofa/simulation/expression/Compiler.h>
 #include <sofa/simulation/expression/Plan.h>
 #include <sofa/core/MechanicalParams.h>
 
@@ -131,6 +132,7 @@ private:
         bool scene { false }; ///< a vector of the scene: its new values are pushed to the mapped states
     };
     std::optional<Binding> bindingOf(const Node& variable) const; ///< of a variable not owned by the program
+    CompileOptions compileOptions() const; ///< the bindings of the variables, for the compiler
     std::pair<core::MultiVecCoordId, core::MultiVecDerivId> ownedVector(const Node& variable);
 
     const Context& m_context;

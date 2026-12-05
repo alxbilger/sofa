@@ -828,7 +828,9 @@ private:
 
 Plan compile(const Statements& statements, const CompileOptions& options)
 {
-    return Compiler(statements, options).result();
+    Plan plan = Compiler(statements, options).result();
+    plan.dependencies = dependenciesOf(plan, options);
+    return plan;
 }
 
 }  // namespace sofa::simulation::expression

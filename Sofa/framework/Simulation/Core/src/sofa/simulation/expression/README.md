@@ -13,7 +13,7 @@ This guide assumes no prior knowledge of the library, of automatic differentiati
 3. [The four objects of the library](#3-the-four-objects-of-the-library)
 4. [Tutorial: a first program, step by step](#4-tutorial-a-first-program-step-by-step)
 5. [Usage guide](#5-usage-guide)
-6. [Inspecting: formulas and plans](#6-inspecting-formulas-and-plans)
+6. [Inspecting: formulas, plans and tasks](#6-inspecting-formulas-plans-and-tasks)
 7. [Complete example: a Newton backward Euler scheme](#7-complete-example-a-newton-backward-euler-scheme)
 8. [How it is implemented](#8-how-it-is-implemented)
 9. [Limitations and roadmap](#9-limitations-and-roadmap)
@@ -406,14 +406,15 @@ Two requirements:
 
 ---
 
-## 6. Inspecting: formulas and plans
+## 6. Inspecting: formulas, plans and tasks
 
-There are two views of a computation, for two questions:
+There are three views of a computation, for three questions:
 
 | Call | Shows |
 |---|---|
 | `expr::formula(e, "name")` | **what** is computed, in mathematical notation |
 | `program.plan({ statements }).toString()` | **how** it is computed: the calls of components and the vector operations, in the order they are executed, with their arguments and factors |
+| `program.plan({ statements }).tasksToString()` | **in which order** it must be computed: for each operation, the operations it must wait for (section 6.3) |
 
 `program.nbComponentCalls()` counts the calls of component methods so far: use it, for example, to check that a value is computed only once.
 
@@ -503,6 +504,149 @@ What it shows:
 - **The order of the calls.** Components keep data computed in one call for later calls. `addDForce` of `psi2` (8.) reuses what its `addForce` (4.) computed at `y`; `applyJ` (6.) uses the Jacobian computed by `apply` (1.). `psi1.addForce` (12.) is called only to prepare `psi1.addDForce` (16.): its result is not used.
 - **No useless copies.** The three terms of `H v` are added directly into `f` (14., 15., 16.): no vector is allocated for the terms, and they are not summed afterwards.
 - **The signs.** They follow the conventions of section 2.4: `addForce` adds −gradient, so its result is negated (5.); `addDForce` with `kFactor = -1` adds `+H v`.
+
+### 6.3 `tasksToString`: from an expression to a list of tasks
+
+The plan runs its instructions one after the other. Many of them do not depend on each other, and could run at the same time on different threads, like the tasks of a task-based library (e.g. Taskflow). To do that, one needs to know, for each instruction, which instructions must be finished before it starts. The compiler computes it: each instruction becomes a **task**, with the tasks it **waits for**.
+
+**From an expression to tasks, in three steps:**
+
+1. **The expression** says what to compute: `f <- -(grad mass(x) + grad psi(x))`.
+2. **The plan** (section 6.2) lists the operations that compute it, in an order that works.
+3. **The tasks** keep only the order that matters. Each operation reads some things and writes others (vectors, scalars, the internal data of a component). Task B waits for an earlier task A in three cases:
+   - B **reads** what A **writes**: B needs the result of A;
+   - B **writes** what A **reads**: B must not overwrite a value before A has read it;
+   - both **write** the same thing: the final value must be the one of B.
+
+   Two more rules:
+   - **The calls of a component keep their order.** A component can keep data from one call to the next: e.g. `addForce` computes the stiffness that `addDForce` uses.
+   - **Variables sharing a vector are the same thing.** For example, `x` and `position` can both be bound to the position vector of the scene.
+
+Only the direct waits are printed: if B waits for A and C waits for B, C does not list A.
+
+The **stages** summarize the result. Stage 1 holds the tasks that wait for nothing, stage 2 the tasks that only wait for stage 1, and so on. All the tasks of a stage could run at the same time. The number of stages is the length of the longest chain of tasks: with enough threads, it is the number of steps needed.
+
+The examples below use the scenes of the tests (`ExpressionBasics_test.cpp`, `Expression_test.cpp`). The printed text is what `tasksToString()` returns; the sentences translate it.
+
+#### Example 1: two forces added into the same vector
+
+```cpp
+program.plan({ expr::assign(f, -grad(ctx.potential(x), x)) }).tasksToString()
+```
+
+```
+f <- -(grad mass(x) + grad psi(x))
+    1. resetVec(zero_x)
+    2. resetVec(f)
+    3. mass.addForce(f: f, x: x, v: zero_x)   after 1, 2
+    4. psi.addForce(f: f, x: x, v: zero_x)    after 3
+  4 tasks in 3 stages:
+    stage 1: 1, 2
+    stage 2: 3
+    stage 3: 4
+```
+
+In English:
+
+1. Set the vector `zero_x` to zero. *(It waits for nothing.)*
+2. Set the force vector `f` to zero. *(It waits for nothing: tasks 1 and 2 can run at the same time.)*
+3. When `zero_x` and `f` are ready (tasks 1 and 2), ask the mass to add its force (gravity) at `x` into `f`.
+4. When the mass has added its force (task 3), ask the force field `psi` to add its force at `x` into `f`.
+
+Why does 4 wait for 3? Both add into `f`. The order of a sum does not matter mathematically, but it changes the rounding of floating-point numbers. Keeping the order of the plan keeps the results identical to a run on one thread. To run 3 and 4 at the same time, each force would need its own vector, summed afterwards: more memory, and results that differ in the last digits.
+
+#### Example 2: two names for the same vector
+
+`velocity` and `v` are two variables bound to the same vector of the scene (the velocity). `v0` and `w` are vectors owned by the program.
+
+```cpp
+program.plan({ expr::assign(v0, velocity), expr::assign(v, 2 * w) }).tasksToString()
+```
+
+```
+v0 <- velocity
+v <- 2*w
+    1. vOp(v0 = velocity)
+    2. vOp(v = 2*w)                          after 1
+    3. propagate(v)   to the mapped states   after 2
+  3 tasks in 3 stages:
+    stage 1: 1
+    stage 2: 2
+    stage 3: 3
+```
+
+In English:
+
+1. Copy the velocity into `v0`.
+2. When the velocity has been copied (task 1), write `2 w` into `v`.
+3. When `v` is written (task 2), push the new velocity to the mapped states.
+
+Task 2 does not read anything task 1 writes, but `v` *is* the velocity. Writing it before task 1 has copied it would copy the new value instead of the old one. This is the pattern of a time step: the scheme saves the state of the beginning of the step (`x0`, `v0`), then overwrites it.
+
+#### Example 3: two branches through a mapping
+
+The scene of section 2.1: the mapping `phi` maps X to Y, the force field `psi1` acts on X and `psi2` on Y. The statement computes the Hessian applied to `v` (the plan is the one of section 6.2).
+
+```
+f <- J_phi(x)^T hess psi2(y) v_y + dJ_phi(x)^T[grad psi2(y)] v + hess psi1(x) v
+  where
+    y   = phi(x)
+    v_y = J_phi(x) v
+    1. phi.apply(out: y, in: x)
+    2. resetVec(zero_y)
+    3. resetVec(g_psi2)
+    4. psi2.addForce(f: g_psi2, x: y, v: zero_y)                                   after 1, 2, 3
+    5. vOp(g_psi2 = -g_psi2)                                                       after 4
+    6. phi.applyJ(out: v_y, in: v)                                                 after 1
+    7. resetVec(c1)
+    8. psi2.addDForce(df: c1, dx: v_y, x: y, v: zero_y, kFactor: -1, bFactor: 0)   after 4, 6, 7
+    9. phi.updateK(childForce: g_psi2)                                             after 5, 6
+   10. resetVec(g_psi1)
+   11. resetVec(zero_x)
+   12. psi1.addForce(f: g_psi1, x: x, v: zero_x)                                   after 10, 11
+   13. resetVec(f)
+   14. phi.applyJT(out: f, in: c1)                                                 after 8, 9, 13
+   15. phi.applyDJT(out: f, childForce: g_psi2, dx: v, kFactor: 1)                 after 14
+   16. psi1.addDForce(df: f, dx: v, x: x, v: zero_x, kFactor: -1, bFactor: 0)      after 12, 15
+  16 tasks in 7 stages:
+    stage 1: 1, 2, 3, 7, 10, 11, 13
+    stage 2: 4, 6, 12
+    stage 3: 5, 8
+    stage 4: 9
+    stage 5: 14
+    stage 6: 15
+    stage 7: 16
+```
+
+In English:
+
+1. Apply the mapping `phi` to `x`: this gives `y`, the position on Y.
+2. Set `zero_y` to zero.
+3. Set `g_psi2` to zero.
+4. When `y`, `zero_y` and `g_psi2` are ready (1, 2, 3), ask `psi2` to add its force at `y` into `g_psi2`. `psi2` also computes and keeps its stiffness at `y`.
+5. When the force is computed (4), negate it: `g_psi2` now holds the gradient of `psi2`.
+6. When `phi` has been applied at `x` (1), push `v` to Y: `v_y = J v`. `phi` uses the Jacobian it computed in task 1.
+7. Set `c1` to zero.
+8. When `psi2` has its stiffness (4), and `v_y` (6) and `c1` (7) are ready, ask `psi2` to add its stiffness times `v_y` into `c1`.
+9. When the gradient `g_psi2` is ready (5), and after the previous call of `phi` (6), prepare the geometric stiffness of `phi` for this gradient.
+10. Set `g_psi1` to zero.
+11. Set `zero_x` to zero.
+12. When `g_psi1` and `zero_x` are ready (10, 11), ask `psi1` to add its force at `x` into `g_psi1`. Only its stiffness, computed at the same time, is used later.
+13. Set `f` to zero.
+14. When `c1` (8), the geometric stiffness of `phi` (9) and `f` (13) are ready, bring `c1` back to X (`Jᵀ c1`) and add it into `f`.
+15. After the previous addition into `f` (14), add the geometric stiffness of `phi` times `v` into `f`.
+16. When `psi1` has its stiffness (12), and after the previous addition into `f` (15), add the stiffness of `psi1` times `v` into `f`.
+
+What it shows:
+
+- **Two independent branches.** Tasks 10, 11 and 12 (`psi1`, on X) wait for nothing on Y. They could run while `phi` and `psi2` work.
+- **Hidden dependencies are kept.** Task 6 reads only `v`, but waits for task 1: `applyJ` uses the Jacobian that `apply` computed. Task 9 waits for task 6 for the same reason: they are two calls of `phi`.
+- **The additions into `f` form a chain** (14, 15, 16), as in example 1.
+- **Stages.** With enough threads, the 16 tasks take 7 steps. Stage 1 alone holds 7 tasks. The stages are only an indication: a `resetVec` is much cheaper than an `addDForce`.
+
+To draw the graph: `plan.toDot()` returns it in the Graphviz format. The component calls are in bold. Render it with `dot -Tsvg plan.dot -o plan.svg`.
+
+The tasks are not run in parallel yet: the program still runs the instructions in the order of the plan. The dependencies show how much could be gained, and are the first step towards a parallel executor.
 
 ---
 
@@ -739,14 +883,16 @@ The work is split in two:
 | `Clear`, `VOp` | `vOp` on each state | `Zero`, `Sum`, `Scale`, `Retract`, copies |
 | `Project` | `projectResponse` of the projective constraints | `Project` |
 | `Propagate` | pushforward through the mapping graph | assignment of a point or a tangent of the scene |
-| `SquaredNorm`, `SetScalar`, `AddScalar` | dot product, scalar arithmetic | scalars |
+| `SquaredNorm`, `Dot` | `vDot` on each state | `SquaredNorm`, `Dot` |
+| `SetScalar`, `AddScalar` | scalar arithmetic | scalars |
 
-**Compilation**, in four steps:
+**Compilation**, in five steps:
 
 1. **Emission.** Each statement is compiled in order. A node is emitted once (memoized), after its inputs. An assignment forgets the emitted values depending on the assigned variable, so they are emitted again if used later.
 2. **Fusion.** Most component calls *add* to their output. A linear combination `a t1 + b t2 + ...` is computed by calling the components of its terms directly into one vector, with the coefficients as factors (`kFactor`, `factor`). A term or a sum used only once, by a sum, a scale or a projection, has no vector of its own (it is *absorbed*). `addForce` adds −g: the gradients are added first, and the vector is negated once.
 3. **Linearizations.** Every call has the linearizations it needs (`Instruction::needs`) and the one it prepares (`Instruction::prepares`). The compiler simulates which linearization each component holds; if another call of the same component happened in between, it repeats the preparing call.
 4. **Allocation.** Copies into a vector that is not read in between are removed (the value is computed in place). Then each temporary vector gets a **slot** per state: a slot is reused as soon as the value it held is dead. The number of slots is the number of temporary vectors the plan needs on each state.
+5. **Dependencies** (`Dependencies.cpp`). For each instruction, the list of what it reads and writes: the storage of its vectors on each state (a slot of the pool, a kept vector, a vector of the scene, a vector owned by the program), its scalars, and its component. Instructions are visited in order. For each resource, the last instruction that wrote it and the instructions that read it since are recorded. An instruction waits for the last writer of everything it touches, and, for what it writes, for the readers since. Then the dependencies implied by others are removed. A propagation calls mappings outside the plan: it is ordered with all the mapping calls of the plan, and with the other propagations. The `Written` instructions are bookkeeping, done by the program in the order of the plan: they are not tasks. Sharing the slots of the pool creates dependencies between values that are unrelated; using more slots would give more parallelism.
 
 **Running.** The program allocates the slots once, in a pool shared by all its plans (so different plans reuse the same vectors), and keeps them until it is destroyed. Variables owned by the program have their own vectors. A run builds the `MultiVecId`s of the vectors and executes the instructions.
 
@@ -785,7 +931,7 @@ Coefficients are accumulated per component and per kind. Each kind must have a s
 - **Retract** uses an identity differential, which is exact for vector spaces and first-order for rigid frames.
 - **Parameters.** `grad(forces, parameters)` needs a parameter `Variable` kind, operations for the derivatives with respect to parameters, and an extension of the force field API.
 - **Performance.** Plans are compiled once, linear combinations are fused into the component calls, and the temporary vectors are reused. Not done yet:
-  - no parallel execution of independent instructions (`TaskScheduler`);
+  - no parallel execution of independent instructions: the dependencies are computed (section 6.3), but the executor is sequential;
   - `aM + bB + cK` calls `addMDx` and `addDForce` (with kFactor and bFactor) separately, where SOFA solvers call `addMBKdx` once;
   - like terms are collected only when they are the same node or two derivatives of the same gradient: `M(u) + M(w)` is not rewritten `M(u + w)`;
   - a plan is looked up by its statements, in a map, at each run.
@@ -803,8 +949,9 @@ Coefficients are accumulated per component and per kind. Each kind must have a s
 | `Rules.h/.cpp` | the differentiation rule table, `DiffOptions`, `MissingRulePolicy` |
 | `Differentiation.h/.cpp` | `grad`, `jvp`, `vjp`, `transpose`: forward and reverse sweeps |
 | `Context.h/.cpp` | variables, `potential`, `metric`, `project`, built from a `MappingGraph` |
-| `Plan.h/.cpp` | statements (`assign`, `evaluate`, `linearize`), and the plan: instructions, vectors, `toString` |
+| `Plan.h/.cpp` | statements (`assign`, `evaluate`, `linearize`), and the plan: instructions, vectors, dependencies, `toString`, `tasksToString`, `toDot` |
 | `Compiler.h/.cpp` | statements to plan: emission, fusion, linearizations, allocation |
+| `Dependencies.cpp` | the order between the instructions of a plan (`dependenciesOf`): the tasks and what they wait for |
 | `Program.h/.cpp` | runs statements: plans cache, vectors, the executor (the only code calling SOFA), linearizations |
 | `LinearSystem.h/.cpp` | lowering of an operator to a SOFA `LinearSolver` |
 | `../../../../test/ExpressionBasics_test.cpp` | small tests, one concept each, on a single state: **start here** |
@@ -821,6 +968,7 @@ Coefficients are accumulated per component and per kind. Each kind must have a s
 | cotangent | a force-like vector: it measures tangents (force × velocity = power) |
 | DAG | directed acyclic graph: the structure of an expression |
 | damping | B = −∂g/∂r, the derivative of the forces with respect to velocities |
+| dependency | task B depends on task A if B must wait for A to finish (B reads what A writes, or writes what A reads or writes) |
 | expression | a description of a computation (`Scalar`, `Field`, `LinOp`), evaluated only on demand |
 | dot product | ⟨c, t⟩, a cotangent applied to a tangent: a number, e.g. a work |
 | field | a point, tangent or cotangent of the scene, with a value on each state concerned |
@@ -858,8 +1006,10 @@ Coefficients are accumulated per component and per kind. Each kind must have a s
 | root state | a state not computed from another one; holds the unknowns |
 | scalar function | psi(y; r): a force field seen as a function giving an energy |
 | seed | the input variable of a `LinOp` (`dx`, `dv`, ...) |
+| stage | the tasks that only wait for tasks of the previous stages: they could run at the same time |
 | statement | an order given to a program: `assign`, `evaluate` or `linearize` |
 | stiffness | K = −H, the derivative of the forces with respect to positions |
 | substitute | replace a variable by an expression in another expression |
 | tangent | a velocity-like vector: a small motion from a point |
+| task | an instruction of a plan, with the tasks it waits for; independent tasks could run in parallel |
 | variable | a named input of expressions, bound or owned |

@@ -228,4 +228,100 @@ std::string Plan::toString() const
     return oss.str();
 }
 
+namespace
+{
+
+/// The number of each task, as printed (from 1; 0 for the instructions which are not tasks).
+sofa::type::vector<int> taskNumbers(const Plan& plan)
+{
+    sofa::type::vector<int> numbers;
+    int number = 0;
+    for (const auto& i : plan.instructions) numbers.push_back(i.isTask() ? ++number : 0);
+    return numbers;
+}
+
+/// The stage of each task: 1 + the latest stage of the tasks it waits for.
+sofa::type::vector<int> stagesOf(const Plan& plan)
+{
+    sofa::type::vector<int> stages(plan.instructions.size(), 0);
+    for (std::size_t i = 0; i < plan.instructions.size(); ++i)
+    {
+        if (!plan.instructions[i].isTask()) continue;
+        stages[i] = 1;
+        for (const int p : plan.dependencies[i]) stages[i] = std::max(stages[i], stages[p] + 1);
+    }
+    return stages;
+}
+
+std::string listOf(const sofa::type::vector<int>& numbers)
+{
+    std::string result;
+    for (const int n : numbers) result += (result.empty() ? "" : ", ") + std::to_string(n);
+    return result;
+}
+
+}  // namespace
+
+std::string Plan::tasksToString() const
+{
+    const auto numbers = taskNumbers(*this);
+    const auto stages = stagesOf(*this);
+
+    std::ostringstream oss;
+    for (const auto& d : descriptions) oss << d;
+
+    // the tasks, and the tasks they wait for
+    std::size_t width = 0;
+    for (const auto& i : instructions)
+        if (i.isTask()) width = std::max(width, textOf(*this, i).size());
+    for (std::size_t k = 0; k < instructions.size(); ++k)
+    {
+        if (!numbers[k]) continue;
+        const auto text = textOf(*this, instructions[k]);
+        sofa::type::vector<int> after;
+        for (const int p : dependencies[k]) after.push_back(numbers[p]);
+        std::sort(after.begin(), after.end());
+        oss << std::setw(5) << numbers[k] << ". " << text;
+        if (!after.empty()) oss << std::string(width - text.size(), ' ') << "   after " << listOf(after);
+        oss << "\n";
+    }
+
+    // the stages
+    const int nbStages = stages.empty() ? 0 : *std::max_element(stages.begin(), stages.end());
+    const int nbTasks = numbers.empty() ? 0 : *std::max_element(numbers.begin(), numbers.end());
+    oss << "  " << nbTasks << (nbTasks == 1 ? " task" : " tasks") << " in " << nbStages
+        << (nbStages == 1 ? " stage" : " stages") << ":\n";
+    for (int stage = 1; stage <= nbStages; ++stage)
+    {
+        sofa::type::vector<int> tasks;
+        for (std::size_t k = 0; k < instructions.size(); ++k)
+            if (stages[k] == stage) tasks.push_back(numbers[k]);
+        oss << "    stage " << stage << ": " << listOf(tasks) << "\n";
+    }
+    return oss.str();
+}
+
+std::string Plan::toDot() const
+{
+    const auto numbers = taskNumbers(*this);
+    const auto escaped = [](std::string text)
+    {
+        for (std::size_t p = text.find('"'); p != std::string::npos; p = text.find('"', p + 2)) text.insert(p, "\\");
+        return text;
+    };
+
+    std::ostringstream oss;
+    oss << "digraph plan {\n  node [shape=box, fontname=\"monospace\"];\n";
+    for (std::size_t k = 0; k < instructions.size(); ++k)
+    {
+        if (!numbers[k]) continue;
+        oss << "  t" << numbers[k] << " [label=\"" << numbers[k] << ". " << escaped(textOf(*this, instructions[k]))
+            << "\"" << (instructions[k].isComponentCall() ? ", style=bold" : "") << "];\n";
+    }
+    for (std::size_t k = 0; k < instructions.size(); ++k)
+        for (const int p : dependencies[k]) oss << "  t" << numbers[p] << " -> t" << numbers[k] << ";\n";
+    oss << "}\n";
+    return oss.str();
+}
+
 }  // namespace sofa::simulation::expression

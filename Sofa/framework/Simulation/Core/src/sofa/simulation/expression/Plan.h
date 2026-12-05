@@ -107,6 +107,9 @@ struct SOFA_SIMULATION_CORE_API Instruction
 
     [[nodiscard]] bool isComponentCall() const;
 
+    /// Does it compute something? (Written is bookkeeping, done by the Program in the order of the plan.)
+    [[nodiscard]] bool isTask() const { return kind != Kind::Written; }
+
     /// The operands which are vectors (the others are scalars).
     [[nodiscard]] sofa::type::vector<int> vectors() const;
 };
@@ -155,7 +158,22 @@ struct SOFA_SIMULATION_CORE_API Plan
     /// Linearizations used but not prepared by the plan (prepared by a Linearize statement before)
     sofa::type::vector<Linearization> requirements;
 
+    /**
+     * For each instruction, the instructions which must be finished before it starts (indices in
+     * instructions, only the direct ones). Instructions which do not depend on each other could
+     * run in parallel. See dependenciesOf() in Compiler.h for the rules.
+     */
+    sofa::type::vector<sofa::type::vector<int>> dependencies;
+
+    /// The instructions, numbered as in the plan.
     [[nodiscard]] std::string toString() const;
+
+    /// The instructions as tasks: each one with the tasks it waits for, then the stages (the tasks
+    /// of a stage only wait for tasks of the previous stages).
+    [[nodiscard]] std::string tasksToString() const;
+
+    /// The graph of the tasks, in the Graphviz format (e.g. dot -Tsvg plan.dot -o plan.svg).
+    [[nodiscard]] std::string toDot() const;
 };
 
 }  // namespace sofa::simulation::expression
