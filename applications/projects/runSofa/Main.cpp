@@ -582,10 +582,10 @@ int main(int argc, char** argv)
         sofa::simulation::common::cleanup();
         // - the plugins registered in the plugin manager (their libraries stay
         //   loaded: they are needed to name the functions of the call stacks),
-        std::vector<std::string> pluginPaths;
-        for (const auto& [path, plugin] : pluginManager.getPluginMap())
-            pluginPaths.push_back(path);
         {
+            std::vector<std::string> pluginPaths;
+            for (const auto& [path, plugin] : pluginManager.getPluginMap())
+                pluginPaths.push_back(path);
             // unloadPlugin() remembers the names of the unloaded plugins
             sofa::helper::MemoryTracker::IgnoreLeaksScope ignore;
             for (const auto& path : pluginPaths)
