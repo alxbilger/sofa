@@ -45,6 +45,11 @@ using sofa::scenechecking::SceneCheckerListener;
 #include <sofa/helper/Factory.h>
 #include <sofa/helper/cast.h>
 #include <sofa/helper/BackTrace.h>
+#include <sofa/helper/config.h>
+#if SOFA_ENABLE_MEMORY_TRACKER
+#include <sofa/helper/MemoryTracker.h>
+#include <sofa/helper/logging/LoggingMessageHandler.h>
+#endif
 #include <sofa/helper/system/FileRepository.h>
 #include <sofa/helper/system/FileSystem.h>
 using sofa::helper::system::FileSystem;
@@ -306,6 +311,24 @@ int main(int argc, char** argv)
         "Number of samples for MSAA (Multi Sampling Anti Aliasing ; value < 2 means disabled"
     );
 
+#if SOFA_ENABLE_MEMORY_TRACKER
+    bool memoryLeaks = false;
+    unsigned int memoryLeaksDepth = 16;
+    argParser->addArgument(
+        cxxopts::value<bool>(memoryLeaks)
+        ->default_value("false")
+        ->implicit_value("true"),
+        "memory-leaks",
+        "record the allocations made after the initialization and report at exit those never freed (slows down allocations)"
+    );
+    argParser->addArgument(
+        cxxopts::value<unsigned int>(memoryLeaksDepth)
+        ->default_value("16"),
+        "memory-leaks-depth",
+        "number of call stack frames recorded per allocation with --memory-leaks (0 to 32)"
+    );
+#endif
+
     // first option parsing to see if the user requested to show help
     argParser->parse();
 
@@ -466,6 +489,17 @@ int main(int argc, char** argv)
     GUIManager::SetDimension(width, height);
     GUIManager::CenterWindow();
 
+#if SOFA_ENABLE_MEMORY_TRACKER
+    // Start recording after the initialization of SOFA, of the plugins and of
+    // the GUI: what they keep until the end of the process is not a leak.
+    std::uint64_t memoryLeaksCheckpoint = 0;
+    if (memoryLeaks)
+    {
+        sofa::helper::MemoryTracker::setLeakTrackingEnabled(true, memoryLeaksDepth);
+        memoryLeaksCheckpoint = sofa::helper::MemoryTracker::checkpoint();
+    }
+#endif
+
     // Create and register the SceneCheckerListener before scene loading
     if(!noSceneCheck)
     {
@@ -533,9 +567,42 @@ int main(int argc, char** argv)
 
     if (groot!=nullptr)
         sofa::simulation::node::unload(groot);
+    groot.reset();
 
 
     GUIManager::closeGUI();
+
+#if SOFA_ENABLE_MEMORY_TRACKER
+    if (memoryLeaks)
+    {
+        // Release what SOFA keeps on purpose until the end of the process, so
+        // that only the memory nobody owns anymore is reported:
+        // - the cleanup of the libraries and of the plugins (it is done only
+        //   once: the call at the end of main becomes a no-op),
+        sofa::simulation::common::cleanup();
+        // - the plugins registered in the plugin manager (their libraries stay
+        //   loaded: they are needed to name the functions of the call stacks),
+        std::vector<std::string> pluginPaths;
+        for (const auto& [path, plugin] : pluginManager.getPluginMap())
+            pluginPaths.push_back(path);
+        {
+            // unloadPlugin() remembers the names of the unloaded plugins
+            sofa::helper::MemoryTracker::IgnoreLeaksScope ignore;
+            for (const auto& path : pluginPaths)
+                pluginManager.unloadPlugin(path);
+        }
+        // - the messages kept for the GUI log.
+        sofa::helper::logging::MainLoggingMessageHandler::getInstance().reset();
+
+        std::ostringstream report;
+        const std::size_t leaks = sofa::helper::MemoryTracker::reportLeaks(report, memoryLeaksCheckpoint);
+        sofa::helper::MemoryTracker::setLeakTrackingEnabled(false);
+        if (leaks > 0)
+            msg_warning(appName) << "Memory still allocated after the scene was unloaded:\n" << report.str();
+        else
+            msg_info(appName) << "No memory leak detected";
+    }
+#endif
 
     sofa::simulation::common::cleanup();
 
