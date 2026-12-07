@@ -8,6 +8,7 @@ set(SOURCE_FILES
     Factory_test.cpp
     IotaView_test.cpp
     KdTree_test.cpp
+    MemoryTracker_test.cpp
     NameDecoder_test.cpp
     OptionsGroup_test.cpp
     SelectableItem_test.cpp

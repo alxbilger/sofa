@@ -48,6 +48,8 @@ set(HEADER_FILES
     ${SRC_ROOT}/MarchingCubeUtility.h
     ${SRC_ROOT}/MatEigen.h
     ${SRC_ROOT}/MemoryManager.h
+    ${SRC_ROOT}/MemoryTracker.h
+    ${SRC_ROOT}/MemoryTrackerHooks.h
     ${SRC_ROOT}/NameDecoder.h
     ${SRC_ROOT}/narrow_cast.h
     ${SRC_ROOT}/OptionsGroup.h
@@ -105,6 +107,7 @@ set(HEADER_FILES
     ${SRC_ROOT}/system/DynamicLibrary.h
     ${SRC_ROOT}/system/FileSystem.h
     ${SRC_ROOT}/system/Locale.h
+    ${SRC_ROOT}/system/MemoryInfo.h
     ${SRC_ROOT}/system/PipeProcess.h
     ${SRC_ROOT}/system/PluginManager.h
     ${SRC_ROOT}/system/SetDirectory.h
@@ -149,6 +152,7 @@ set(SOURCE_FILES
     ${SRC_ROOT}/Factory.cpp
     ${SRC_ROOT}/GenerateRigid.cpp
     ${SRC_ROOT}/LCPcalc.cpp
+    ${SRC_ROOT}/MemoryTracker.cpp
     ${SRC_ROOT}/MarchingCubeUtility.cpp
     ${SRC_ROOT}/NameDecoder.cpp
     ${SRC_ROOT}/OptionsGroup.cpp
@@ -180,6 +184,7 @@ set(SOURCE_FILES
     ${SRC_ROOT}/system/DynamicLibrary.cpp
     ${SRC_ROOT}/system/FileSystem.cpp
     ${SRC_ROOT}/system/Locale.cpp
+    ${SRC_ROOT}/system/MemoryInfo.cpp
     ${SRC_ROOT}/system/PipeProcess.cpp
     ${SRC_ROOT}/system/PluginManager.cpp
     ${SRC_ROOT}/system/SetDirectory.cpp
@@ -249,6 +254,8 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL Darwin)
 elseif(CMAKE_SYSTEM_NAME STREQUAL Windows)
     # Windows library, used in system::FileSystem
     target_link_libraries(${PROJECT_NAME} PRIVATE Shlwapi)
+    # Psapi: GetProcessMemoryInfo, used in system::MemoryInfo
+    target_link_libraries(${PROJECT_NAME} PRIVATE Psapi)
 endif()
 
 # Eigen (header only)
@@ -289,6 +296,23 @@ if(CMAKE_CONFIGURATION_TYPES)
     target_compile_definitions(${PROJECT_NAME} PRIVATE "SOFA_BUILD_MULTI_CONFIGURATION=1")
 else()
     target_compile_definitions(${PROJECT_NAME} PRIVATE "SOFA_BUILD_MULTI_CONFIGURATION=0")
+endif()
+
+# Memory tracker: replace operator new/delete in Sofa.Helper and in every module
+# linking it, so that sofa::helper::MemoryTracker sees their allocations.
+# Off by default: it adds a few atomic operations to each allocation.
+option(SOFA_ENABLE_MEMORY_TRACKER "Track the memory allocated by SOFA modules (sofa::helper::MemoryTracker). Slows down allocations." OFF)
+if(SOFA_ENABLE_MEMORY_TRACKER)
+    set(MEMORY_TRACKER_HOOKS_FILE "MemoryTrackerHooks.cpp")
+    target_sources(${PROJECT_NAME}
+        PRIVATE ${SRC_ROOT}/${MEMORY_TRACKER_HOOKS_FILE}
+        INTERFACE
+            "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/${SRC_ROOT}/${MEMORY_TRACKER_HOOKS_FILE}>"
+            "$<INSTALL_INTERFACE:include/${PROJECT_NAME}/sofa/helper/${MEMORY_TRACKER_HOOKS_FILE}>"
+    )
+    install(FILES ${SRC_ROOT}/${MEMORY_TRACKER_HOOKS_FILE}
+            DESTINATION include/${PROJECT_NAME}/sofa/helper
+            COMPONENT headers)
 endif()
 
 sofa_treat_warnings_as_errors(${PROJECT_NAME})
