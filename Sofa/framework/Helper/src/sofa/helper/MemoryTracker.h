@@ -45,7 +45,7 @@ struct MemoryTrackerStats
 };
 
 /// A block allocated while leak tracking was enabled, and not freed yet.
-struct MemoryTrackerAllocation
+struct SOFA_HELPER_API MemoryTrackerAllocation
 {
     const void* address { nullptr };
     std::size_t size { 0 };          ///< size requested by the caller
