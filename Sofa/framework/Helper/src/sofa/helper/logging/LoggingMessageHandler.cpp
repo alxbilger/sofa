@@ -38,7 +38,8 @@ void LoggingMessageHandler::doProcess(Message& m)
 
 void LoggingMessageHandler::reset()
 {
-    m_messages.clear() ;
+    // swap instead of clear() to also release the memory of the messages
+    vector<Message>().swap(m_messages);
 }
 
 size_t LoggingMessageHandler::activate()
