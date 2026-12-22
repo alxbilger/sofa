@@ -24,11 +24,13 @@
 #include <sofa/helper/logging/Messaging.h>
 #include <vector>
 #include <algorithm>
+#include <array>
 #include <functional>
 #include <iostream>
 #include <fstream>
 #include <cstring>
 #include <iomanip>
+#include <Eigen/Core>
 
 
 namespace sofa::helper
@@ -36,6 +38,43 @@ namespace sofa::helper
 
 using namespace std;
 using namespace sofa::helper::system::thread;
+
+namespace
+{
+
+/// Product between N consecutive rows of the compliance matrix and the constraint forces.
+template<int N>
+std::array<SReal, N> multiplyRows(const SReal* const* rows, const SReal* force, const int dim)
+{
+    // Below this size, the overhead of the vectorized dot product is greater than its benefit
+    constexpr int minVectorizedDim = 24;
+
+    std::array<SReal, N> result {};
+    if (dim < minVectorizedDim)
+    {
+        for (int i = 0; i < dim; ++i)
+        {
+            for (int row = 0; row < N; ++row)
+            {
+                result[row] += rows[row][i] * force[i];
+            }
+        }
+    }
+    else
+    {
+        // Explicitly vectorized by Eigen: compilers are not allowed to reorder the floating-point
+        // operations of a reduction, unless in fast-math mode
+        using ConstVectorMap = Eigen::Map<const Eigen::Matrix<SReal, Eigen::Dynamic, 1> >;
+        const ConstVectorMap forceMap(force, dim);
+        for (int row = 0; row < N; ++row)
+        {
+            result[row] = ConstVectorMap(rows[row], dim).dot(forceMap);
+        }
+    }
+    return result;
+}
+
+}
 
 LCP::LCP() : maxConst(0), tol(0.00001), numItMax(1000), useInitialF(true), mu(0.0), dim(0)
 {
@@ -1597,7 +1636,7 @@ int nlcp_gaussseidel(int dim, SReal *dfree, SReal**W, SReal *f, SReal mu, SReal 
         return 0;
     }
     // iterators
-    int it,c1,i;
+    int it,c1;
 
     // memory allocation of vector d
     SReal *d;
@@ -1636,13 +1675,10 @@ int nlcp_gaussseidel(int dim, SReal *dfree, SReal**W, SReal *f, SReal mu, SReal 
             set3Dof(f,index1, 0, 0, 0); //		f[3*index] = 0.0; f[3*index+1] = 0.0; f[3*index+2] = 0.0;
 
             // computation of actual d due to contribution of other contacts
-            dn=dfree[3*index1]; dt=dfree[3*index1+1]; ds=dfree[3*index1+2];
-            for (i=0; i<dim; i++)
-            {
-                dn += W[3*index1  ][i]*f[i];
-                dt += W[3*index1+1][i]*f[i];
-                ds += W[3*index1+2][i]*f[i];
-            }
+            const std::array<SReal, 3> Wf = multiplyRows<3>(W + 3*index1, f, dim);
+            dn = dfree[3*index1  ] + Wf[0];
+            dt = dfree[3*index1+1] + Wf[1];
+            ds = dfree[3*index1+2] + Wf[2];
             d_1[0] = dn + W[3*index1  ][3*index1  ]*f_1[0]+W[3*index1  ][3*index1+1]*f_1[1]+W[3*index1  ][3*index1+2]*f_1[2];
             d_1[1] = dt + W[3*index1+1][3*index1  ]*f_1[0]+W[3*index1+1][3*index1+1]*f_1[1]+W[3*index1+1][3*index1+2]*f_1[2];
             d_1[2] = ds + W[3*index1+2][3*index1  ]*f_1[0]+W[3*index1+2][3*index1+1]*f_1[1]+W[3*index1+2][3*index1+2]*f_1[2];
@@ -1678,11 +1714,7 @@ int nlcp_gaussseidel(int dim, SReal *dfree, SReal**W, SReal *f, SReal mu, SReal 
             SReal sum_d = 0;
             for (int c=0;  c<numContacts ; c++)
             {
-                dn = dfree[3*c];
-                for (int k = 0; k < dim; k++)
-                {
-                    dn += W[3 * c][k] * f[k];
-                }
+                dn = dfree[3*c] + multiplyRows<1>(W + 3*c, f, dim)[0];
                 if (dn < 0)
                     sum_d += -dn;
             }
@@ -1753,7 +1785,7 @@ int nlcp_gaussseidelTimed(int dim, SReal *dfree, SReal**W, SReal*f, SReal mu, SR
     const ctime_t tdiff = (ctime_t)(timeout*CTime::getTicksPerSec());
 
     // iterators
-    int it,c1,i;
+    int it,c1;
 
     // memory allocation of vector d
     SReal*d;
@@ -1791,13 +1823,10 @@ int nlcp_gaussseidelTimed(int dim, SReal *dfree, SReal**W, SReal*f, SReal mu, SR
             set3Dof(f,index1, 0, 0, 0); //		f[3*index] = 0.0; f[3*index+1] = 0.0; f[3*index+2] = 0.0;
 
             // computation of actual d due to contribution of other contacts
-            dn=dfree[3*index1]; dt=dfree[3*index1+1]; ds=dfree[3*index1+2];
-            for (i=0; i<dim; i++)
-            {
-                dn += W[3*index1  ][i]*f[i];
-                dt += W[3*index1+1][i]*f[i];
-                ds += W[3*index1+2][i]*f[i];
-            }
+            const std::array<SReal, 3> Wf = multiplyRows<3>(W + 3*index1, f, dim);
+            dn = dfree[3*index1  ] + Wf[0];
+            dt = dfree[3*index1+1] + Wf[1];
+            ds = dfree[3*index1+2] + Wf[2];
             d_1[0] = dn + W[3*index1  ][3*index1  ]*f_1[0]+W[3*index1  ][3*index1+1]*f_1[1]+W[3*index1  ][3*index1+2]*f_1[2];
             d_1[1] = dt + W[3*index1+1][3*index1  ]*f_1[0]+W[3*index1+1][3*index1+1]*f_1[1]+W[3*index1+1][3*index1+2]*f_1[2];
             d_1[2] = ds + W[3*index1+2][3*index1  ]*f_1[0]+W[3*index1+2][3*index1+1]*f_1[1]+W[3*index1+2][3*index1+2]*f_1[2];
@@ -1862,7 +1891,7 @@ int nlcp_gaussseidelTimed(int dim, SReal *dfree, SReal**W, SReal*f, SReal mu, SR
 void gaussSeidelLCP1(int dim, FemClipsReal * q, FemClipsReal ** M, FemClipsReal * res, SReal tol, int numItMax, SReal minW, SReal maxF, std::vector<SReal>* residuals)
 {
     int compteur;	// compteur de boucle
-    int compteur2, compteur3;	// compteur de boucle
+    int compteur2;	// compteur de boucle
 
     SReal f_1;
     SReal error=0.0;
@@ -1873,12 +1902,7 @@ void gaussSeidelLCP1(int dim, FemClipsReal * q, FemClipsReal ** M, FemClipsReal 
         error=0.0;
         for (compteur2=0; compteur2<dim; compteur2++)
         {
-            //res[compteur2]=(FemClipsReal)0.0;
-            res[compteur2]=q[compteur2];
-            for (compteur3=0; compteur3<dim; compteur3++)
-            {
-                res[compteur2]+=M[compteur2][compteur3]* res[dim+compteur3]/* + q[compteur2]*/;
-            }
+            res[compteur2] = q[compteur2] + multiplyRows<1>(M + compteur2, res + dim, dim)[0];
             res[compteur2] -= M[compteur2][compteur2]* res[dim+compteur2];
             f_1 = res[dim+compteur2];
 
