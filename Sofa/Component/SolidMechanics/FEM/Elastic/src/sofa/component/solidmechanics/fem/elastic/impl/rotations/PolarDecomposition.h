@@ -33,7 +33,7 @@ namespace sofa::component::solidmechanics::fem::elastic
 enum class Fit { Rigid, Affine };
 
 /// How the polar decomposition is computed: 
-/// Standard calls Decompose::polarDecomposition
+/// Standard calls Decompose::polarDecomposition, except for embedded elements, which use Stable
 /// Stable calls Decompose::polarDecomposition_stable
 enum class Algorithm { Standard, Stable };
 
@@ -78,30 +78,25 @@ struct PolarDecomposition
         const auto t0 = computeElementCentroid(nodesRestPosition);
 
         sofa::type::Mat<NumberOfNodesInElement, DataTypes::spatial_dimensions, sofa::Real_t<DataTypes>> Q(sofa::type::NOINIT);
+        sofa::Real_t<DataTypes> traceM {};
         for (sofa::Size j = 0; j < NumberOfNodesInElement; ++j)
         {
             Q[j] = nodesRestPosition[j] - t0;
+            traceM += Q[j].norm2();
         }
 
-        if constexpr (Codimension > 0)
+        // Condition the matrices against deterioration due to small element size by scaling
+        // with 1/tr(M). Computed rotations are unaffected.
+        const auto oneByTraceM = static_cast<sofa::Real_t<DataTypes>>(1) / traceM;
+        if constexpr (FitType == Fit::Affine && Codimension == 0)
         {
-            // M is singular for embedded elements; use the rigid-fit weights.
-            return Q;
+            const auto M = Q.multTranspose(Q);
+            return Q * (M * oneByTraceM).inverted() * oneByTraceM;
         }
         else
         {
-            const auto M = Q.multTranspose(Q);
-            // Condition the matrices against deterioration due to small element size by scaling
-            // with 1/tr(M). Computed rotations are unaffected.
-            const auto oneByTraceM = static_cast<sofa::Real_t<DataTypes>>(1) / sofa::type::trace(M);
-            if constexpr (FitType == Fit::Affine)
-            {
-                return Q * (M * oneByTraceM).inverted() * oneByTraceM;
-            }
-            else
-            {
-                return Q * oneByTraceM;
-            }
+            // M is singular for embedded elements: the rigid-fit weights are also used for the affine fit.
+            return Q * oneByTraceM;
         }
     }
 
@@ -132,7 +127,8 @@ struct PolarDecomposition
 
         const auto F = computeFitMatrix<NumberOfNodesInElement>(nodesPosition, computeFitWeights(nodesRestPosition));
 
-        if constexpr (AlgorithmType == Algorithm::Standard)
+        // F is singular for embedded elements: only the stable algorithm supports it.
+        if constexpr (AlgorithmType == Algorithm::Standard && Codimension == 0)
         {
             sofa::helper::Decompose<sofa::Real_t<DataTypes>>::polarDecomposition(F, rotationMatrix);
         }

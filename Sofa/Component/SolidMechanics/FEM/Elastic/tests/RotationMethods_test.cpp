@@ -551,4 +551,80 @@ TEST(RotationMethods, irregularHexahedronRenumbering)
     EXPECT_FALSE(meetsRenumbering<HexahedronRotation<Vec3Types>>(irregularHexahedron, rotatedStretch3D, hexahedronNumbering));
 }
 
+// Elements embedded in a space of higher dimension, for several element sizes.
+
+/// Checks the rigid motion with all the polar decomposition methods.
+template <class DataTypes, class ElementType, std::size_t N>
+void checkEmbeddedRigidMotion(const Nodes<DataTypes, N>& restPositions, const Matrix<DataTypes>& R0)
+{
+    for (const SReal size : {1e3, 1.0, 1e-3})
+    {
+        SCOPED_TRACE(size);
+        Nodes<DataTypes, N> scaledRestPositions = restPositions;
+        for (auto& node : scaledRestPositions)
+        {
+            node *= size;
+        }
+
+        EXPECT_TRUE((meetsRigidMotion<RigidFitPolarDecomposition<DataTypes, ElementType>>(scaledRestPositions, R0)));
+        EXPECT_TRUE((meetsRigidMotion<AffineFitPolarDecomposition<DataTypes, ElementType>>(scaledRestPositions, R0)));
+        EXPECT_TRUE((meetsRigidMotion<RigidFitStablePolarDecomposition<DataTypes, ElementType>>(scaledRestPositions, R0)));
+        EXPECT_TRUE((meetsRigidMotion<AffineFitStablePolarDecomposition<DataTypes, ElementType>>(scaledRestPositions, R0)));
+    }
+}
+
+TEST(RotationMethods, embeddedTriangleRigidMotion)
+{
+    for (const auto& R0 : {Matrix<Vec3Types>::Identity(), rotation3D})
+    {
+        checkEmbeddedRigidMotion<Vec3Types, sofa::geometry::Triangle>(irregularTriangleFlat, R0);
+        checkEmbeddedRigidMotion<Vec3Types, sofa::geometry::Triangle>(irregularTriangleTilted, R0);
+    }
+}
+
+TEST(RotationMethods, embeddedQuadRigidMotion)
+{
+    for (const auto& R0 : {Matrix<Vec3Types>::Identity(), rotation3D})
+    {
+        checkEmbeddedRigidMotion<Vec3Types, sofa::geometry::Quad>(embedElement(irregularQuad2D), R0);
+        checkEmbeddedRigidMotion<Vec3Types, sofa::geometry::Quad>(tiltElement(irregularQuad2D), R0);
+    }
+}
+
+TEST(RotationMethods, embeddedEdge2DRigidMotion)
+{
+    const Nodes<Vec2Types, 2> edge {sofa::type::Vec2(0.0, 0.0), sofa::type::Vec2(1.0, 2.0)};
+    for (const auto& R0 : {Matrix<Vec2Types>::Identity(), rotation2D})
+    {
+        checkEmbeddedRigidMotion<Vec2Types, sofa::geometry::Edge>(edge, R0);
+    }
+}
+
+/// The rotation of an edge about itself is undetermined: only its direction is checked.
+template <class Method>
+void checkEdge3DRigidMotion(SReal size)
+{
+    for (const auto& direction : {sofa::type::Vec3(1.0, 0.0, 0.0), sofa::type::Vec3(1.0, 1.0, 0.0), sofa::type::Vec3(-1.0, 2.0, 3.0)})
+    {
+        const Nodes<Vec3Types, 2> restPositions {sofa::type::Vec3(), direction * size};
+        for (const auto& R0 : {Matrix<Vec3Types>::Identity(), rotation3D})
+        {
+            const Nodes<Vec3Types, 2> positions {R0 * restPositions[0], R0 * restPositions[1]};
+            const auto R = extractRotation<Method>(positions, restPositions);
+            EXPECT_LT((R * direction - R0 * direction).norm(), 1e-10) << "direction " << direction << ", size " << size;
+        }
+    }
+}
+
+TEST(RotationMethods, embeddedEdge3DRigidMotion)
+{
+    for (const SReal size : {1e3, 1.0, 1e-3})
+    {
+        checkEdge3DRigidMotion<RigidFitPolarDecomposition<Vec3Types, sofa::geometry::Edge>>(size);
+        checkEdge3DRigidMotion<AffineFitPolarDecomposition<Vec3Types, sofa::geometry::Edge>>(size);
+        checkEdge3DRigidMotion<RigidFitStablePolarDecomposition<Vec3Types, sofa::geometry::Edge>>(size);
+        checkEdge3DRigidMotion<AffineFitStablePolarDecomposition<Vec3Types, sofa::geometry::Edge>>(size);
+    }
+}
+
 }
